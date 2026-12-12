@@ -7,6 +7,11 @@ measurement that closed them.
 
 ## Delivered (do not re-open)
 
+- **Sideways placement and edge scoring**: exact RGB prefix/suffix matching,
+  raster-order column sums for the tolerant path, reuse of prepared vertical
+  means, packed edge rows and shared score runs. The benchmark now supports
+  `--synthetic 1280x720x30 --horizontal --no-preview`. See the December pass
+  in [performance.md](performance.md) for the A/B results and limits.
 - **Normal-mode drag residue on fractional scale** — the user's "4K striping"
   was this, not stitched output: normal mode, *before the first release*, while
   the box shrinks under fast pointer motion. Fixed by the dirty-band outset in
@@ -68,13 +73,9 @@ measurement that closed them.
 
 ## P1 — measured, smaller, or risky
 
-4. **A genuine horizontal placement costs ~8.7 ms.** `place_horizontally` builds
-   three descriptors from pixels per call: the frame's ladder (session gain +
-   levels), the canvas strip's ladder, and the search. The zero-delta fix removed
-   the *spurious* calls; a real snake capture still pays this on every turn.
-   Next step: measure a snake corpus (or synthesise one with `--synthetic` plus
-   a horizontal path), then build the ladders from one contiguous strip copy
-   instead of per-pixel store reads. Keep the pixels identical.
+4. **Sideways recordings**: measure the fraction of exact overlaps on a live
+   horizontal capture with repaints and reversals. The transposed synthetic
+   page isolates ideal translations; it cannot estimate that fraction.
 
 5. **`replay-frames` reprojection check** — 26 s of the 30 s `real-5-4k` replay.
    It locates each accepted frame's content in the canvas the stitcher just

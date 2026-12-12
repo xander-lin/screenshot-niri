@@ -344,13 +344,33 @@ seconds-long action.
   key only seeds the first frame. A horizontal fallback runs only when the user
   indicated a horizontal direction.
 
-### The decision tree, and what is actually a branch
+### Exact RGB translation
+
+One translated viewport has a suffix in common with the other's prefix.
+`engine/exact.rs` projects each viewport onto the same central scanline along
+the motion axis. Every exact 2D translation must also match on that line.
+Knuth-Morris-Pratt failure links give the longest overlap and its longest
+proper border in each direction, in linear time. All shorter possibilities
+are borders of that border. This is enough to rule out every legal rival,
+including short matches and periodic repeats, without enumerating offsets.
+
+The projection alone never proves equality. A unique nonzero shift must cover
+at least half the previous viewport. The matcher compares **every RGB byte**
+in the new rectangle's intersection with the canvas, including older content
+on a reversal. Missing coverage or a single difference defeats the proof.
+Success commits through the normal placement path. On the horizontal axis
+this test precedes building the two column descriptors; it respects the
+fallback direction. On the vertical axis it runs only when the already-built
+ladder has no edges, so colour-only motion can be observed without charging
+every vertical scroll for another full image comparison.
+
+### The edge decision tree
 
 `place` is four searches followed by refusal; each search feeds the *same* gate.
 Written as the code's nesting:
 
 ```
-ladder = prebuilt means ? from_means : from_source      (uniform → NoBoundaries)
+ladder = prebuilt means ? from_means : from_source      (empty → exact RGB or NoBoundaries)
 prediction = pos + last_delta + trend
 
 last_delta?  → impulse window  pred ± max(24, 1.05|Δ|) ─┐
@@ -360,7 +380,8 @@ last_delta?  → impulse window  pred ± max(24, 1.05|Δ|) ─┐
               else             refusal
 ```
 
-The gate (`decide_from_costs`) has six branches, in cost order: sort; winner
+The gate (`decide_from_costs`) uses stable minima for the winner and runner-up;
+only plausible ties need sorting. Its checks are winner
 cost ≤ 0.08, or the `second/best ≥ 2.5` margin escape; ambiguity `second/best <
 1.5` → colour check → nearest to the window centre; colour verification; the
 boundary-direction check when the winner compared ≤ 8 rows; and, outside the
@@ -395,12 +416,20 @@ same order as a band's tone range, so the ceiling rejects correct placements),
 and dropping the margin escape for thin evidence (real motion blur legitimately
 needs it — 116-190 compared rows on `real-long`). What *was* simplified is the
 code, not the decision: all three scored searches and the thin stage now share
-one scoring path (`window_costs` → `score_tops`), `decide` is no longer a
+one scoring path (`ScoreCache::window` → `score_tops`), `decide` is no longer a
 duplicate of `decide_ring`, and the scoring path is the one that parallelises
 (see `docs/performance.md`). The remaining complexity is calibration — the
 numbers in the gate — not structure.
 
-The canvas is `StitchedFrame`, and its storage is the memory-critical part:
+The edge index uses two bit sets per row: bins at level ≥1 and bins at level
+≥2. Crossing either threshold adds exactly one to absolute difference, so
+two XOR population counts reproduce the scalar L1 distance. Only the first
+set counts toward the denominator. Holes are `None` in a double-ended queue;
+an observed flat row is `Some` with both sets empty. The run cache stores
+the count and score before the evidence floor, so the thin stage can reuse
+the guard's work. The order and thresholds of the four searches are unchanged.
+
+The pixel canvas is `StitchedFrame`, and its storage is the memory-critical part:
 
 ```
 CanvasStore

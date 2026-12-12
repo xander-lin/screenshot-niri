@@ -526,6 +526,13 @@ Lesson entry format: **Context**, **Root cause**, **Correction**, **Prevention**
   3. **Branch names are load-bearing when two variants share a version number.** The packer's first check is now `branch == variant`, which is exactly the state that was silently wrong for 28 minutes.
   4. When a mirrored pair of branches exists, the same mistake exists in both directions: after fixing `niri`, audit the `plain` assets too (both of its 0.2.2 assets carried the niri README).
 
+### 46. Exact RGB matching is a useful special case, but copying every vertical overlap costs more than scoring edges
+
+- **Context**: Two colours with the same weighted luminance (`[150,0,0]` and `[0,77,0]`) made a uniquely moving pattern look flat. The original stitcher returned `Pending` at the first step. A bidirectional prefix/suffix search on one RGB line followed by byte verification fixed it, but trying this on every frame raised 3840x2160 synthetic vertical push mean from 3.79 to 5.31 ms (median of three, v3).
+- **Root cause**: Vertical conversion already builds the descriptor means. When clean frames overlap almost completely, verifying the candidate reads nearly two more images. Horizontal placement instead normally needs to build both descriptors from scratch.
+- **Correction**: Try the proof before horizontal descriptor construction and only for an empty vertical ladder. Require a unique shift over both directions including short legal rivals, at least half a viewport in common, and every RGB byte of the canvas intersection present and equal. Stream the horizontal fallback in row order and use the converted means when seeding the next vertical column.
+- **Prevention**: Measure both directions independently with `stitch-bench --synthetic` and `--horizontal`; also check real captures. Test exact shifts against exhaustive search including periodic ties, an off-line changed pixel, holes and a reversal on equal-luminance colours. Compare the packed fallback with independent scalar scores, including a thin re-read of the guard window.
+
 ## Verification Memory
 
 - **Release 0.2.2 rebuilt (2026-11-18)**: the three `screenshot-niri` 0.2.2 assets were rebuilt from `niri` HEAD `69b373e` after the mixed-variant failure (lesson 45) and re-uploaded to the same release tag; the AUR `sha256sums` were re-pinned from the downloaded files. `tools/package-release.sh` gained the variant/source/freshness/distinctness probes and the post-pack archive audit described above.

@@ -48,9 +48,9 @@
 | 层 | 类型 | 存什么 | 谁写 |
 |---|---|---|---|
 | 像素画布 | `StitchedFrame` → `CanvasStore` | 64 行 tile、lz4 冷压缩、每行 coverage、`current_origin`/`anchor_origin` | `append_frame_at_position` |
-| 描述子画布 | `EdgeCanvas` | 沿滚动轴每行的 48 bins × 3 级（0/1/2）、`filled`、`nonzero`、`origin_row` | `commit`（`EdgeCanvas::write`） |
+| 描述子画布 | `EdgeCanvas` | 沿滚动轴每行的 48 bins × 3 级（0/1/2），按 `origin_row` 索引的 `VecDeque<Option<EdgeRow>>` | `commit`（`EdgeCanvas::write`） |
 
-一帧的描述子是 `EdgeLadder`：`levels`（rows × bins）、`scoring_rows`（最多 `EDGE_MAX_SCORING_ROWS = 192` 条最强边界行，升序）、`row_mass`（每行非零级数，供分母）。
+一帧的描述子是 `EdgeLadder`：`levels` 每行两个 `u64`，分别表示达到第一级和第二级的 bin。两行各自异或后，两个置位数之和**恰好等于逐 bin 绝对差之和**，分母只数第一级的置位数。按非零 bin 数做直方图，先给强行分配名额，同强度按行号取前者，`scoring_rows` 仍按行号升序，最多 192 行。画布中的 `None` 是空洞，两个位集均为空的 `Some` 是已观测的平坦行。
 
 `EdgeCanvas` 是**一列**（沿轴），没有 x 维度；这正是水平放置后必须 `reset` + 重新 `commit` 的原因（§8）。
 
@@ -82,10 +82,10 @@
 | `anchor` | 上一个**已验证**位置（锚点搜索中心） | **冻结** |
 | `last_delta` / `trend` | 上一步位移与其趋势（预测） | **冻结** |
 | `frame_rows` | 上一帧的行数（重叠/守卫半径） | 不变 |
-| `pending_ladder` / `pending_top` | `place` → `commit` 之间传递的一帧描述子 | `place` 开头清空 |
+| `pending_ladder` | `place` → `commit` 之间传递的一帧描述子 | `place` 开头清空 |
 | `session_gain` / `gain_decided` | 整个会话唯一的量化增益 | 不变（第一帧无边界时递延） |
 
-`pending_top` 目前**只写不读**（commit 用的是参数 `requested_top`），是清理候选；`pending_ladder` 是真实契约："place 造好的描述子给 commit 用，避免第二次读帧"。
+位置由 `commit` 的 `requested_top` 给出；`pending_ladder` 复用 `place` 造好的描述子，避免第二次读帧。
 
 ---
 
@@ -159,15 +159,19 @@ primary = accepted_direction.axis()           // 上一次真正移动的轴
 
 ## 4. 引擎 `place` 的五段
 
-`place` 是**纯的**：只读请求与画布，不写任何状态；接受时把描述子放进 `pending_ladder`、位置放进 `pending_top`，由 `commit` 消费。
+`place` 不改画布和运动状态；接受时把描述子放进 `pending_ladder`，由 `commit` 消费。
 
 前置检查（任一失败即拒绝，且**不进入搜索**）：
 
 ```
 描述子：prebuilt 可用则用（尺寸/layout/长度必须匹配），否则 EdgeLadder::from_source
 gain：  gain_decided ? session_gain : 本帧峰值（递延规则）
-canvas 存在？ bins 一致？ scoring_rows 非空（全平帧 = NoBoundaries）
+canvas 存在？ bins 一致？ scoring_rows 为空 → 尝试精确 RGB 位移，无法证明则 NoBoundaries
 ```
+
+**精确 RGB 位移**（`engine/exact.rs`）：在滚动方向的中心线上双向求“前一帧后缀 = 当前帧前缀”。KMP 失配链给出最长重叠和次长重叠，所有更短的候选都不会更长。两方向合计只准一个合法非零位移，且至少重叠半帧；更短但达到 `minimum_overlap` 的并列也会让证明失败。再检查新矩形与整张画布的交集，任何未覆盖像素或 RGB 字节差异都会使证明失败。横向在建描述子之前试，失败则走 §8 的边界匹配；纵向只在没有边界时试，避免普通竖滚多读两张图。
+
+四段共用一个 `ScoreCache`，按连续位置段保存原始代价及可比行数。取出之后才应用各阶段的证据门槛，薄证据阶段因此可以复用守卫的计算结果。
 
 预测：`predicted_top = pos + round(last_delta + trend)`。
 
@@ -240,9 +244,9 @@ canvas 存在？ bins 一致？ scoring_rows 非空（全平帧 = NoBoundaries�
 | 顺序 | 检查 | 条件 | 失败 |
 |---|---|---|---|
 | 1 | 样本量 | `len < 4` | `InsufficientEvidence` |
-| 2 | 排序 | 按 cost 升序 | — |
+| 2 | 胜者 | 线性取最低 cost；同分保留最先出现的位置 | — |
 | 3 | 次优 | basin 外最便宜（`basin = max(frame_rows/8, 2)`） | `None` → ratio = 0 |
-| 4 | 并列者 | cost ≤ best×1.5，basin 外，按 basin 去重 | 只用于 tie-break |
+| 4 | 并列者 | cost ≤ best×1.5，歧义时才按 cost 稳定排序、按 basin 去重 | 只用于 tie-break |
 | 5 | 优势比 | `second_over_best`（best=0 且 second>0 → ∞；否则 second/best） | — |
 | 6 | 绝对上限 | `best > 0.08` 且 `ratio < 2.5` | `NoCandidate` |
 | 7 | 歧义 | `ratio < 1.5` → 对 winner + 并列者做像素校验，存活者取离中心最近；一个都不存活 | `Ambiguous` |
@@ -305,11 +309,11 @@ canvas 存在？ bins 一致？ scoring_rows 非空（全平帧 = NoBoundaries�
 ### 6.2 `engine.commit`
 
 - 消费 `pending_ladder`（没有则重建）。
-- `canvas.write(requested_top, ladder)`：只写 `filled == false` 的行；向上越界时先 `shift_forward`/重定基。
+- `canvas.write(requested_top, ladder)`：只写 `None` 的行；向上越界时从队首扩展并更新 `origin_row`，已有行的逻辑坐标不变。
 - `pos = anchor = requested_top`。
 - `last_delta = requested_top − previous`；`trend = 0.5×trend + 0.5×(delta − last_delta)`。
 - `gain_decided` 为假且本帧有边界 → 锁定会话增益。
-- `pending_top = None`；`last_committed_ladder` 留作调试。
+- `last_committed_ladder` 留作调试。
 
 `commit_known_step`（几何编辑用）：完全相同的写入，但**不更新** `last_delta`/`trend`（盒子移动不是滚动）。
 
@@ -369,11 +373,11 @@ consecutive_refusals += 1
 ```
 place_horizontally(stitched, previous_rect, frame, direction)
 1. 无方向提示且不是 primary → 拒绝（内容不告诉你往哪边）
-2. gain = session_gain_on(frame, Horizontal)
-3. frame_ladder = from_source_on(frame, Horizontal)
+2. 按 §4 验证精确位移，符合方向要求则直接返回；否则继续
+3. column_means 逐行累加各列，密集均值决定 gain，再用 from_means 建 frame_ladder
 4. strip = previous_rect 的像素区域（**必须**是上一帧矩形：
    更宽的带会含从未抓取的列，0 字节污染描述子，蛇形第一次左移就被拒）
-5. strip_ladder = from_source_on(strip, Horizontal)；bins 必须一致
+5. strip_ladder = from_means(column_means(strip), gain)；尺寸必须一致
 6. 一次性 EdgeCanvas(strip_ladder)，pos = previous_x
 7. 窗口：primary → previous_x ± width（两个方向都合法）；
         fallback → 只搜提示指向的一侧
@@ -381,7 +385,7 @@ place_horizontally(stitched, previous_rect, frame, direction)
 9. 接受 → Place { rect.x = top }
 ```
 
-水平胜出后，垂直引擎必须 `reset` + `commit`（§3.4）：`EdgeCanvas` 只有一列，原来的行是在别的列上采的。
+水平胜出后，垂直引擎通过 `start_column` 执行 `reset` + `commit`（§3.4）：`EdgeCanvas` 只有一列，原来的行是在别的列上采的。转换时已计算的均值可以复用；若经过列抽样，标定 gain 仍需读取完整像素。
 
 ---
 
@@ -434,7 +438,7 @@ place_horizontally(stitched, previous_rect, frame, direction)
 
 1. **注释漂移**（本轮已修 4 处）：`pending_ladder` 的文档里混进了一段 `consecutive_refusals` 的说明；"Stage 4" 有一段自相矛盾的重复；`far_placement_supported` 还在用旧的 `used == scoring_rows` 说法；拒绝路径注释还写着"下面的 stale-edge recovery"（那段已删）。根因是"设计变更只改代码"。建议：闸门注释里不写具体数字，数字只进常量表。
 2. **一个长函数**：`push_frame_sources` 约 550 行、6 个出口（初始化 / 重复 / 两个接受 / 两个拒绝）；`place` 反而是 160 行的五段式。树是清楚的，但它是**读出来的**，不是**看出来的**——`push_frame_sources` 里的"重复→转换→选轴→落盘"本可以是四行调用。建议按阶段抽函数：`duplicate_gate` / `prepare_frame` / `choose_axis` / `apply_placement`，让 `push_frame_sources` 只剩一棵 30 行的树。
-3. **隐式不变量**：`pending_top` 只写不读；`last_engine_top`/`canvas_origin` 主要给诊断与几何编辑；`previous_perceptual_*` 只服务 legacy。本文 §2 的字段表补上了这层说明，但代码里没有单一出处。
+3. **隐式不变量**：`last_engine_top`/`canvas_origin` 主要给诊断与几何编辑；`previous_perceptual_*` 只服务 legacy 和深度诊断。本文 §2 的字段表补上了这层说明。
 3. **轴决策分居两处**：引擎会返回零位移的 `Place`，调用方再决定"要不要问另一轴"；规则靠两处注释 + 一个测试维系。建议收进 `choose_axis`，让"零位移不是答案"只出现一次。
 4. **recovery 的命名**：`find_dirty_overlap_recovery` 是活的脏边修复（在 `Place` 之后）；它曾经与死掉的 `find_nomatch_recovery` 成对，名字高度相似、行为完全不同。删除之后这一点已经缓解，但"recovery"仍值得在函数名里带出"dirty edge"。
 5. **命名四件套**：`place`（决策）/ `accept`（决策封装）/ `apply`（像素落盘）/ `commit`（描述子落盘）。没有对照表时，新人很容易把 `commit` 当成"写像素"（§0 的表就是为此写的）。

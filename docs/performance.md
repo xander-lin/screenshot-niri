@@ -17,6 +17,7 @@ asset rather than a scratch probe. Two modes:
 ./target/release/stitch-bench --dir testdata/frames/real-long
 ./target/release/stitch-bench --synthetic 1920x1080x60
 ./target/release/stitch-bench --synthetic 1920x1080x60 --step 120
+./target/release/stitch-bench --synthetic 1280x720x30 --horizontal --no-preview
 ```
 
 It reports the three numbers that matter for a long capture, all of which the UI
@@ -603,7 +604,55 @@ release, not optional extras. Sample-based PGO (AutoFDO, from `perf` samples) an
 both optimise layout rather than vector width, so their ceiling is the PGO
 result above rather than the `target-cpu` result.
 
-## What remains
+## 2026-12-12: exact RGB translations and packed edge scoring
+
+The reference is the joint implementation at `9add212` with the benchmark-only
+change `c587529` applied to both sides. Ryzen 9 7940HX, locked release builds,
+`RUSTFLAGS='-C target-cpu=x86-64-v3'`, no concurrent builds or replays. Each
+cell is the median of three runs, in milliseconds, excluding initialisation.
+`--no-preview` measures the entire stitcher push, including conversion and
+canvas growth, excluding decoding, preview and Wayland. For a recorded input
+use `--dir testdata/frames/NAME`; synthetic runs use the default 40 px step.
+
+| Input | Mean before | Mean after | p95 before | p95 after |
+|---|---:|---:|---:|---:|
+| `real-1` | 0.17 | 0.14 | 0.70 | 0.51 |
+| `real-2` | 0.17 | 0.12 | 0.45 | 0.24 |
+| `real-3` | 0.07 | 0.07 | 0.18 | 0.16 |
+| `real-4-4k` | 0.57 | 0.43 | 0.92 | 0.45 |
+| `real-5-4k` | 0.49 | 0.42 | 1.01 | 0.77 |
+| `real-long` | 1.31 | 1.19 | 2.79 | 2.65 |
+| `1920x1080x60` vertical | 0.91 | 0.88 | 1.11 | 1.10 |
+| `3840x2160x30` vertical | 3.79 | 3.89 | 3.92 | 4.36 |
+| `1280x720x30 --horizontal` | 15.96 | 1.00 | 17.07 | 1.07 |
+
+**Interpretation.** The 16x result is for clean sideways translations on a
+synthetic page, all 29 steps accepted in both builds. No horizontal screencopy
+corpus was used to estimate that ratio. The vertical 4K mean is inconclusive:
+three alternating pairs at `3840x2160x60` gave 3.95 vs 3.80 ms, p95 4.32 vs
+4.34 ms. On the two recorded 4K sessions the means fell by 25% and 14%.
+
+**Why it works.** A prefix/suffix search plus full RGB verification bypasses
+building column descriptors for unambiguous sideways translations. Repaints
+fall back to raster-order column sums. `start_column` reuses vertical means.
+Vertical frames with no luminance edges can now match on colour alone. Trying
+full RGB verification on *every* vertical push cost 5.31 ms at `3840x2160x30`;
+the vertical index is already built and usually cheaper. For indexed matches
+two threshold masks encode every row exactly. Active-bin counts select the
+strongest rows in linear time. A deque grows at either end. Contiguous score
+runs let the guard and thin stage share measurements; only plausible ties are
+sorted. See [the algorithm](mechanism.md#exact-rgb-translation).
+
+**Correctness.** `verify-corpora --jobs 2` matched all 11 existing baselines;
+`replay-frames --dir DIR --save OUT.png` gave byte-identical PNGs (`cmp`) for
+every input. This preserves the existing fractional-scale flags. The new
+equal-luminance reversal test was `Pending` on the reference and now verifies
+each delta and every output pixel in both orientations. An exhaustive binary
+sequence oracle checks all pairs up to length seven, including ties. Other
+tests cover an off-line repaint, missing coverage, dense and pooled column
+means against a transpose, and packed scores against a scalar reference.
+
+## What remained after the October passes
 
 * **The descriptor's arithmetic — 26% at 1080p.** Fused into the conversion row
   loop and vectorised at ~1.3 cycles per pixel; 4K halves the pixels it reads
@@ -658,7 +707,6 @@ A performance change is only accepted when all of these hold:
 * `cargo test` green in all four feature combinations — `default`,
   `stitch-legacy`, `trace-logs`, `canvas-raw-tiles`. `stitch-legacy` matters
   because several of these changes touch code that build still compiles.
-* all seven corpora unchanged: `204/97/7/3/7/7/78` accepted, `0` misplaced,
-  `0` uncovered.
+* all 11 corpora unchanged against the executable table in `src/bin/verify-corpora.rs`.
 * `stitch-bench` measured three times, same machine, median reported.
 * no probe left behind: `grep -rn 'PROBE\|probe!' src/` must be empty.

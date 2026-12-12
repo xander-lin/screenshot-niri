@@ -833,7 +833,7 @@ pub(super) fn viewport_rect_covered_by_stitched(
 
 pub(super) fn canvas_overlap_rect(
     stitched: &StitchedFrame,
-    frame: &impl RgbSource,
+    frame: &(impl RgbSource + ?Sized),
     frame_x: i32,
     frame_y: i32,
 ) -> Option<(u32, u32, u32, u32)> {

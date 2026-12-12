@@ -19,7 +19,8 @@
 //! here, and `docs/stitch-direction-and-dms.md` for the head-to-head against
 //! DMS's stitcher.
 
-#[cfg(test)]
+mod exact;
+
 use std::collections::VecDeque;
 
 use super::rgb::RgbSource;
@@ -316,20 +317,90 @@ pub(super) struct PrebuiltMeans<'a> {
     pub means: &'a [f32],
 }
 
+impl PrebuiltMeans<'_> {
+    fn fits(&self, frame: &dyn RgbSource) -> bool {
+        self.along == frame.height()
+            && Some(self.layout) == BinLayout::for_across(frame.width())
+            && self.means.len() == self.along as usize * self.layout.bins() as usize
+    }
+
+    fn peak(&self) -> f32 {
+        self.means.iter().zip(self.means.iter().skip(self.layout.bins as usize))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max)
+    }
+
+    fn ladder(&self, gain: f32) -> EdgeLadder {
+        EdgeLadder::from_means(self.means, self.along, self.layout, gain)
+    }
+}
+
+impl BinLayout {
+    /// Reduce each horizontal band in raster order. One row read updates all
+    /// columns; the only transpose is of the reduced values, not the pixels.
+    fn column_means(self, frame: &dyn RgbSource, dense: bool) -> Vec<f32> {
+        let width = frame.width() as usize;
+        let mut line = vec![0; width * 3];
+        let mut sums = vec![0u32; width];
+        let mut means = vec![0.0; width * self.bins as usize];
+        let step = if !dense && self.bin_width >= EDGE_POOL_MIN_BIN_WIDTH { 2 } else { 1 };
+        for b in 0..self.bins {
+            let lo = self.body_start + b * self.bin_width;
+            let hi = if b + 1 == self.bins { self.body_end } else { lo + self.bin_width };
+            sums.fill(0);
+            for y in (lo..hi).step_by(step as usize) {
+                frame.row_rgb_into(0, y, frame.width(), &mut line);
+                for (sum, &[r, g, b]) in sums.iter_mut().zip(line.as_chunks::<3>().0) {
+                    *sum += 77 * u32::from(r) + 150 * u32::from(g) + 29 * u32::from(b);
+                }
+            }
+            let count = (hi - lo).div_ceil(step) as f32;
+            for (column, &sum) in means.chunks_exact_mut(self.bins as usize).zip(&sums) {
+                column[b as usize] = ((sum * step) >> 8) as f32 / count;
+            }
+        }
+        means
+    }
+}
+
+/// Unary coding: 0 = 00, 1 = 01, 2 = 11. The L1 distance between two rows
+/// is exactly the Hamming distance of their two threshold sets. The original
+/// normalisation counts active *bins*, so only the first set contributes mass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct EdgeRow {
+    active: u64,
+    strong: u64,
+}
+
+impl EdgeRow {
+    fn quantize(previous: &[f32], current: &[f32], gain: f32) -> Self {
+        const { assert!(EDGE_BINS <= u64::BITS as usize) };
+        let mut row = Self::default();
+        for (i, (&a, &b)) in previous.iter().zip(current).enumerate() {
+            let delta = (a - b).abs() * gain;
+            row.active |= u64::from(delta >= EDGE_LEVEL_ONE) << i;
+            row.strong |= u64::from(delta >= EDGE_LEVEL_TWO) << i;
+        }
+        row
+    }
+
+    fn distance(self, other: Self) -> u32 {
+        (self.active ^ other.active).count_ones() + (self.strong ^ other.strong).count_ones()
+    }
+
+    fn mass(self) -> u32 {
+        self.active.count_ones()
+    }
+}
+
 /// A frame reduced to "where does luminance change, per row".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct EdgeLadder {
     rows: u32,
     bins: u32,
-    /// `rows * bins` levels, 0 / 1 / 2.
-    levels: Vec<u8>,
+    levels: Vec<EdgeRow>,
     /// Row indices that contain at least one boundary, ascending.
     scoring_rows: Vec<u32>,
-    /// Non-zero levels per row. The cost's denominator is the count of non-zero
-    /// bins on both sides; keeping it here lets the scoring loop sum
-    /// `abs_diff` alone and stay vectorisable instead of carrying two
-    /// conditional increments per bin.
-    row_mass: Vec<u16>,
 }
 
 impl EdgeLadder {
@@ -340,11 +411,7 @@ impl EdgeLadder {
     /// uses the neutral 1.0. See `from_source` for why this is decided once
     /// per session rather than per frame.
     pub(super) fn session_gain(frame: &dyn RgbSource) -> f32 {
-        Self::session_gain_on(frame, SearchAxis::Vertical)
-    }
-
-    pub(super) fn session_gain_on(frame: &dyn RgbSource, axis: SearchAxis) -> f32 {
-        Self::gain_for_peak(Self::peak_delta_on(frame, axis))
+        Self::gain_for_peak(Self::peak_delta(frame))
     }
 
     /// The strongest bin-mean delta of the frame along the vertical axis.
@@ -353,7 +420,22 @@ impl EdgeLadder {
     /// session scale (a flat frame is not low-contrast content, it is no
     /// content).
     fn peak_delta(frame: &dyn RgbSource) -> f32 {
-        Self::peak_delta_on(frame, SearchAxis::Vertical)
+        let Some(layout) = BinLayout::for_across(frame.width()) else { return 0.0 };
+        let mut line = vec![0; frame.width() as usize * 3];
+        let mut previous = [0.0; EDGE_BINS];
+        let mut current = [0.0; EDGE_BINS];
+        let mut peak = 0.0f32;
+        for y in 0..frame.height() {
+            frame.row_rgb_into(0, y, frame.width(), &mut line);
+            layout.dense_means_into(&line, &mut current);
+            if y > 0 {
+                for (a, b) in previous.iter().zip(current) {
+                    peak = peak.max((a - b).abs());
+                }
+            }
+            previous = current;
+        }
+        peak
     }
 
     pub(super) fn gain_for_peak(peak: f32) -> f32 {
@@ -364,107 +446,12 @@ impl EdgeLadder {
         }
     }
 
-    /// Reads a frame in axis terms: `(along, across)` positions, where `along`
-    /// is the scroll axis and `across` is the dimension the bins span.
-    fn pixel_on(frame: &dyn RgbSource, axis: SearchAxis, along: u32, across: u32) -> [u8; 3] {
-        match axis {
-            SearchAxis::Vertical => frame.pixel_rgb(across, along),
-            SearchAxis::Horizontal => frame.pixel_rgb(along, across),
-        }
-    }
-
-    /// Reads one line across the axis into packed RGB.
-    ///
-    /// A vertical scroll compares rows, so a line is a row; a horizontal one
-    /// compares columns, so a line is a column and is gathered pixel by pixel.
-    /// The column case stays per-pixel on purpose: gathering a column through a
-    /// row-oriented buffer would read `across` rows to build one line, which is
-    /// more traffic than it saves. Horizontal placements are rare by
-    /// construction (the matcher is built on demand for them), so the common
-    /// path is the one that matters.
-    fn read_across_on(frame: &dyn RgbSource, axis: SearchAxis, position: u32, out: &mut [u8]) {
-        let (_, across) = Self::extent_on(frame, axis);
-        match axis {
-            SearchAxis::Vertical => frame.row_rgb_into(0, position, across, out),
-            SearchAxis::Horizontal => {
-                for a in 0..across as usize {
-                    let pixel = Self::pixel_on(frame, axis, position, a as u32);
-                    out[a * 3..a * 3 + 3].copy_from_slice(&pixel);
-                }
-            }
-        }
-    }
-
-    fn extent_on(frame: &dyn RgbSource, axis: SearchAxis) -> (u32, u32) {
-        match axis {
-            SearchAxis::Vertical => (frame.height(), frame.width()),
-            SearchAxis::Horizontal => (frame.width(), frame.height()),
-        }
-    }
-
-    /// The strongest bin-mean delta along the scroll axis, in luminance levels.
-    fn peak_delta_on(frame: &dyn RgbSource, axis: SearchAxis) -> f32 {
-        let (along, across) = Self::extent_on(frame, axis);
-        if along == 0 || across == 0 {
-            return 0.0;
-        }
-        let margin = across * EDGE_MARGIN_NUMERATOR / EDGE_MARGIN_DENOMINATOR;
-        let body_start = margin.min(across);
-        let body_end = across.saturating_sub(margin).max(body_start);
-        let body_width = body_end - body_start;
-        if body_width == 0 {
-            return 0.0;
-        }
-        let bins = EDGE_BINS.min(body_width as usize) as u32;
-        let bin_width = body_width / bins;
-        let mut previous: Option<Vec<f32>> = None;
-        let mut peak = 0f32;
-        for position in 0..along {
-            let mut row = vec![0f32; bins as usize];
-            for b in 0..bins {
-                let a0 = body_start + b * bin_width;
-                let a1 = if b + 1 == bins { body_end } else { a0 + bin_width };
-                let mut sum = 0u32;
-                let mut count = 0u32;
-                for a in a0..a1 {
-                    let [r, g, bl] = Self::pixel_on(frame, axis, position, a);
-                    sum += 77 * u32::from(r) + 150 * u32::from(g) + 29 * u32::from(bl);
-                    count += 1;
-                }
-                row[b as usize] =
-                    if count == 0 { 0.0 } else { (sum >> 8) as f32 / count as f32 };
-            }
-            if let Some(prev) = previous.as_ref() {
-                for b in 0..bins as usize {
-                    peak = peak.max((row[b] - prev[b]).abs());
-                }
-            }
-            previous = Some(row);
-        }
-        peak
-    }
-
     /// Builds the ladder for a frame.
     ///
     /// The margin exists so a moving scrollbar never enters the comparison; it
     /// is a fixed fraction, not a detection step.
     pub(super) fn from_source(frame: &dyn RgbSource, gain: f32) -> Option<Self> {
-        Self::from_source_on(frame, gain, SearchAxis::Vertical)
-    }
-
-    /// Builds the ladder along `axis`.
-    ///
-    /// The descriptor is the derivative *along the scroll axis*, binned across
-    /// the other dimension: rows of `|dL/dy|` for a vertical scroll, columns of
-    /// `|dL/dx|` for a horizontal one. Everything downstream — the canvas, the
-    /// windows, the gates — addresses "positions along the axis" and needs no
-    /// knowledge of which way that is.
-    pub(super) fn from_source_on(
-        frame: &dyn RgbSource,
-        gain: f32,
-        axis: SearchAxis,
-    ) -> Option<Self> {
-        let (along, across) = Self::extent_on(frame, axis);
+        let (along, across) = (frame.height(), frame.width());
         if along == 0 || across == 0 {
             return None;
         }
@@ -481,12 +468,11 @@ impl EdgeLadder {
         // The shipped path does not get here for the vertical axis: the
         // conversion pass accumulates the same means while the frame is still
         // hot, and the engine quantises those. This remains the definition of
-        // the descriptor for the horizontal axis (a column cannot be gathered
-        // while converting rows) and for the mocks.
+        // the descriptor for selection edits, initialisation and the mocks.
         let mut means = vec![0f32; along as usize * bins_usize];
         let mut row = vec![0u8; across as usize * 3];
         for position in 0..along {
-            Self::read_across_on(frame, axis, position, &mut row);
+            frame.row_rgb_into(0, position, across, &mut row);
             let start = position as usize * bins_usize;
             layout.means_into(&row, &mut means[start..start + bins_usize]);
         }
@@ -517,50 +503,36 @@ impl EdgeLadder {
         // ladder on the scale the canvas was built with; a boundary stronger
         // than the scale simply saturates at level 2, which compares fine.
 
-        // Difference between consecutive positions along the axis.
-        let mut levels = vec![0u8; along as usize * bins_usize];
-        let mut row_mass = vec![0u16; along as usize];
-        for position in 0..along as usize {
-            for b in 0..bins_usize {
-                let index = position * bins_usize + b;
-                let current = means[index];
-                let previous = if position == 0 {
-                    current
-                } else {
-                    means[index - bins_usize]
-                };
-                let delta = (current - previous).abs() * gain;
-                let level = if delta >= EDGE_LEVEL_TWO {
-                    2
-                } else if delta >= EDGE_LEVEL_ONE {
-                    1
-                } else {
-                    0
-                };
-                levels[index] = level;
-                if level > 0 {
-                    row_mass[position] += 1;
-                }
-            }
+        let mut levels = vec![EdgeRow::default(); along as usize];
+        let mut counts = [0usize; EDGE_BINS + 1];
+        let lines = means.chunks_exact(bins_usize);
+        for (dst, (a, b)) in levels.iter_mut().skip(1).zip(lines.clone().zip(lines.skip(1))) {
+            *dst = EdgeRow::quantize(a, b, gain);
+            counts[dst.mass() as usize] += 1;
         }
 
-        // Keep the rows that actually carry boundaries, strongest first, then
-        // restore ascending order so scoring walks memory forwards.
-        let mut order: Vec<u32> = (0..along).filter(|p| row_mass[*p as usize] > 0).collect();
-        order.sort_by(|a, b| {
-            row_mass[*b as usize]
-                .cmp(&row_mass[*a as usize])
-                .then_with(|| a.cmp(b))
-        });
-        order.truncate(EDGE_MAX_SCORING_ROWS);
-        order.sort_unstable();
+        // There are only 48 possible nonzero masses. Budget the strongest
+        // first, then spend each quota in row order (stable on ties).
+        let mut remaining = EDGE_MAX_SCORING_ROWS;
+        counts[0] = 0;
+        for count in counts.iter_mut().rev() {
+            *count = remaining.min(*count);
+            remaining -= *count;
+        }
+        let mut order = Vec::with_capacity(EDGE_MAX_SCORING_ROWS - remaining);
+        for (index, row) in levels.iter().enumerate() {
+            let quota = &mut counts[row.mass() as usize];
+            if *quota > 0 {
+                *quota -= 1;
+                order.push(index as u32);
+            }
+        }
 
         Self {
             rows: along,
             bins: layout.bins,
             levels,
             scoring_rows: order,
-            row_mass,
         }
     }
 
@@ -579,12 +551,13 @@ impl EdgeLadder {
     /// it against the frame. When a placement is wrong, the picture answers
     /// "did the descriptor lose the evidence, or did the decision discard it?"
     pub fn as_grayscale(&self) -> (u32, u32, Vec<u8>) {
-        let scale = [0u8, 85, 170];
-        let data = self
-            .levels
-            .iter()
-            .map(|level| scale[(*level as usize).min(2)])
-            .collect();
+        let mut data = Vec::with_capacity(self.levels.len() * self.bins as usize);
+        for row in &self.levels {
+            for i in 0..self.bins {
+                let level = ((row.active >> i) & 1) + ((row.strong >> i) & 1);
+                data.push(level as u8 * 85);
+            }
+        }
         (self.bins, self.rows, data)
     }
 
@@ -593,10 +566,6 @@ impl EdgeLadder {
         &self.scoring_rows
     }
 
-    fn row_levels(&self, row: u32) -> &[u8] {
-        let start = row as usize * self.bins as usize;
-        &self.levels[start..start + self.bins as usize]
-    }
 }
 
 /// Canvas-side ladder storage in the same coordinate space as [`StitchedFrame`].
@@ -607,60 +576,27 @@ impl EdgeLadder {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct EdgeCanvas {
     bins: u32,
-    levels: Vec<u8>,
-    filled: Vec<bool>,
-    /// Non-zero levels per row, parallel to `filled`.
-    nonzero: Vec<u16>,
+    /// None is a hole. Some(empty) is an observed, featureless row.
+    filled: VecDeque<Option<EdgeRow>>,
     /// Canvas row of `filled[0]`.
     origin_row: i32,
-    filled_lo: i32,
-    filled_hi: i32,
 }
 
 impl EdgeCanvas {
-    fn new(bins: u32, origin_row: i32) -> Self {
+    fn new(bins: u32) -> Self {
         Self {
             bins,
-            levels: Vec::new(),
-            filled: Vec::new(),
-            nonzero: Vec::new(),
-            origin_row,
-            filled_lo: i32::MAX,
-            filled_hi: i32::MIN,
+            filled: VecDeque::new(),
+            origin_row: 0,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.filled_lo > self.filled_hi
+        self.filled.is_empty()
     }
 
-    /// Shifts every stored row forward by `shift`, used when the pixel canvas
-    /// prepends rows (or columns, on the horizontal axis) because a frame
-    /// extended it upward (or leftward).
-    fn shift_forward(&mut self, shift: i32) {
-        if shift <= 0 || self.is_empty() {
-            return;
-        }
-        let shift = shift as usize;
-        let bins = self.bins as usize;
-        let mut levels = vec![0u8; (self.filled.len() + shift) * bins];
-        levels[shift * bins..].copy_from_slice(&self.levels);
-        let mut filled = vec![false; self.filled.len() + shift];
-        filled[shift..].copy_from_slice(&self.filled);
-        let mut nonzero = vec![0u16; self.nonzero.len() + shift];
-        nonzero[shift..].copy_from_slice(&self.nonzero);
-        self.levels = levels;
-        self.filled = filled;
-        self.nonzero = nonzero;
-        // `origin_row` is the logical row of buffer index 0, so prepending
-        // moves it up by `shift`. The *covered logical extent* does not move:
-        // the content stayed where it was, only its buffer indices grew.
-        // Incrementing `filled_lo`/`filled_hi` here as well would claim the
-        // canvas starts `shift` rows lower than it does, and the next `write`
-        // would then land inside rows it wrongly believes are already filled —
-        // `write` skips those, so the new frame's content would never enter the
-        // canvas at all.
-        self.origin_row -= shift as i32;
+    fn end_row(&self) -> i32 {
+        self.origin_row + self.filled.len() as i32
     }
 
     /// Writes `ladder` with its top at canvas row `top`, preserving rows that
@@ -676,44 +612,25 @@ impl EdgeCanvas {
         if ladder.bins != self.bins {
             return;
         }
-        let bins = self.bins as usize;
-        if top < self.origin_row {
-            if self.is_empty() {
-                // Nothing to shift: the first frame of a session is the canvas,
-                // and its top is wherever the caller says it is. `shift_forward`
-                // returns early on an empty canvas, so leaving `origin_row` at
-                // its seed would put every row of the frame at a negative index
-                // and silently write nothing — which is what a session whose
-                // first frame is committed at a negative page row (a selection
-                // edit late in the capture) used to do.
-                self.origin_row = top;
-            } else {
-                self.shift_forward(self.origin_row - top);
+        if self.is_empty() {
+            self.origin_row = top;
+        } else if top < self.origin_row {
+            // Only the index origin moves. Previously verified logical rows
+            // keep their coordinates, including after a negative first commit.
+            let shift = self.origin_row.abs_diff(top) as usize;
+            self.filled.reserve(shift);
+            for _ in 0..shift {
+                self.filled.push_front(None);
             }
+            self.origin_row = top;
         }
-        let start = top - self.origin_row;
-        let needed = (start + ladder.rows as i32).max(self.filled.len() as i32).max(0) as usize;
+        let start = top.abs_diff(self.origin_row) as usize;
+        let needed = start + ladder.levels.len();
         if needed > self.filled.len() {
-            self.levels.resize(needed * bins, 0);
-            self.filled.resize(needed, false);
-            self.nonzero.resize(needed, 0);
+            self.filled.resize(needed, None);
         }
-        for row in 0..ladder.rows as usize {
-            let index = start + row as i32;
-            if index < 0 {
-                continue;
-            }
-            let index = index as usize;
-            if self.filled[index] {
-                continue;
-            }
-            let dst = index * bins;
-            self.levels[dst..dst + bins].copy_from_slice(ladder.row_levels(row as u32));
-            self.filled[index] = true;
-            self.nonzero[index] = ladder.row_mass[row];
-            let logical = self.origin_row + index as i32;
-            self.filled_lo = self.filled_lo.min(logical);
-            self.filled_hi = self.filled_hi.max(logical);
+        for (slot, &row) in self.filled.range_mut(start..needed).zip(&ladder.levels) {
+            slot.get_or_insert(row);
         }
     }
 
@@ -723,8 +640,8 @@ impl EdgeCanvas {
         if self.is_empty() {
             return 0;
         }
-        let lo = top.max(self.filled_lo);
-        let hi = (top + frame_rows as i32).min(self.filled_hi + 1);
+        let lo = top.max(self.origin_row);
+        let hi = (top + frame_rows as i32).min(self.end_row());
         (hi - lo).max(0) as u32
     }
 
@@ -734,22 +651,19 @@ impl EdgeCanvas {
     /// geometric rows, or too few rows that actually carry boundaries. Both are
     /// preconditions, not quality judgements — a sparse page that still has a
     /// handful of boundaries scores normally.
+    #[cfg(test)]
     fn cost_at(&self, ladder: &EdgeLadder, top: i32, min_overlap: u32) -> Option<Score> {
-        self.cost_at_with_floor(ladder, top, min_overlap, EDGE_MIN_COMPARABLE_ROWS)
+        self.score(ladder, top, min_overlap)
+            .filter(|s| s.used >= EDGE_MIN_COMPARABLE_ROWS.min(ladder.scoring_rows.len() as u32))
     }
 
-    /// [`cost_at`](Self::cost_at) with the boundary-row floor spelled out.
-    ///
-    /// The floor is [`EDGE_MIN_COMPARABLE_ROWS`] everywhere a decision can
-    /// afford it. The one caller that passes `1` is the thin-continuation
-    /// escape, which accepts a single-row answer only when it is perfect and
-    /// strictly unique, so the floor is not the safety mechanism there.
-    fn cost_at_with_floor(
+    /// A measurement independent of the search stage. Empty evidence is
+    /// missing, never a perfect match.
+    fn score(
         &self,
         ladder: &EdgeLadder,
         top: i32,
         min_overlap: u32,
-        floor: u32,
     ) -> Option<Score> {
         if ladder.bins != self.bins {
             return None;
@@ -757,38 +671,20 @@ impl EdgeCanvas {
         if self.overlap_rows(top, ladder.rows) < min_overlap {
             return None;
         }
-        let bins = self.bins as usize;
         let mut difference = 0u32;
         let mut denominator = 0u32;
         let mut used = 0u32;
         for &row in &ladder.scoring_rows {
-            let canvas_row = top + row as i32;
-            let index = canvas_row - self.origin_row;
-            if index < 0 || index as usize >= self.filled.len() || !self.filled[index as usize] {
+            let index = (top + row as i32 - self.origin_row) as usize;
+            let Some(&Some(canvas)) = self.filled.get(index) else {
                 continue;
-            }
-            let index = index as usize;
-            let offset = index * bins;
-            let canvas_levels = &self.levels[offset..offset + bins];
-            let frame_levels = ladder.row_levels(row);
-            let mut row_difference = 0u32;
-            for (a, f) in canvas_levels.iter().zip(frame_levels.iter()) {
-                row_difference += u32::from(a.abs_diff(*f));
-            }
-            difference += row_difference;
-            // Exactly the count the per-bin loop used to accumulate: the
-            // non-zero canvas levels plus the non-zero frame levels of this row.
-            denominator += u32::from(self.nonzero[index]) + u32::from(ladder.row_mass[row as usize]);
+            };
+            let frame = ladder.levels[row as usize];
+            difference += canvas.distance(frame);
+            denominator += canvas.mass() + frame.mass();
             used += 1;
         }
-        // A frame cannot be asked for more boundary rows than it has. A page
-        // whose only feature is the boundary between two flat colours offers
-        // exactly one, and demanding three makes it unstitchable however
-        // unambiguous that row is; a dense frame that merely overlaps the canvas
-        // by a sliver still has to show three of its many rows, which is what
-        // refuses jump frames whose only comparable row happens to line up.
-        let required = floor.min(ladder.scoring_rows.len() as u32);
-        if used < required || denominator == 0 {
+        if denominator == 0 {
             return None;
         }
         Some(Score {
@@ -850,33 +746,64 @@ impl RejectReason {
 
 /// Costs already computed during one `place` call.
 ///
-/// The impulse window, the guard band and the anchor band overlap, and a
-/// position's cost depends only on the ladder and the canvas, both of which are
-/// fixed for the duration of the call. Re-checking a position is fine — each
-/// stage applies the gates to its own candidate set, and that is what decides
-/// the answer — but re-*computing* it is wasted work: one position costs about
-/// 9k boundary-cell comparisons. Measured reuse: 9.9% of lookups on real-1,
-/// 8.9% on real-long, 7.0% on lowcontrast-2b.
-///
-/// Keyed by `top` alone, which is sound only because the ladder and the canvas
-/// are fixed for the call; the cache must not outlive `place`.
+/// Each search adds one or two contiguous runs, even on a very tall canvas.
+/// Cache the score before the evidence floor: a one-row match is invisible
+/// to the guard on a dense page, but may matter to thin continuation.
 #[derive(Default)]
 struct ScoreCache {
-    entries: std::collections::HashMap<i32, Option<Score>>,
+    runs: Vec<(i32, Vec<Option<Score>>)>,
 }
 
 impl ScoreCache {
-    /// The cached answer for `top`, or `None` when the position was never
-    /// scored. A cached *miss* is `Some(None)` and is reused as well.
     fn lookup(&self, top: i32) -> Option<Option<Score>> {
-        self.entries.get(&top).copied()
+        self.runs.iter().find_map(|(start, scores)| {
+            scores.get(top.checked_sub(*start)? as usize).copied()
+        })
     }
 
-    fn insert(&mut self, top: i32, score: Option<Score>) {
-        self.entries.insert(top, score);
+    fn window(
+        &mut self,
+        canvas: &EdgeCanvas,
+        ladder: &EdgeLadder,
+        tops: &[i32],
+        min_overlap: u32,
+        floor: u32,
+    ) -> Vec<(f64, i32, u32)> {
+        // A single-boundary page can only supply one row. A dense page
+        // overlapping by a sliver must still meet the normal evidence floor.
+        let required = floor.min(ladder.scoring_rows.len() as u32);
+        let mut costs = Vec::with_capacity(tops.len());
+        let mut rest = tops;
+        while let Some(&top) = rest.first() {
+            if let Some(score) = self.lookup(top) {
+                if let Some(s) = score.filter(|s| s.used >= required) {
+                    costs.push((s.cost, top, s.used));
+                }
+                rest = &rest[1..];
+                continue;
+            }
+            // Stop at the next cached interval or at the hole in an anchor
+            // ring. No per-position hash, and no storage for the gap.
+            let mut len = 1;
+            while len < rest.len() && rest[len] == rest[len - 1] + 1
+                && self.lookup(rest[len]).is_none()
+            {
+                len += 1;
+            }
+            let (run, tail) = rest.split_at(len);
+            let scores = score_tops(canvas, ladder, run, min_overlap);
+            for (&position, &score) in run.iter().zip(&scores) {
+                if let Some(s) = score.filter(|s| s.used >= required) {
+                    costs.push((s.cost, position, s.used));
+                }
+            }
+            self.runs.push((top, scores));
+            rest = tail;
+        }
+        costs
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn cost(
         &mut self,
         canvas: &EdgeCanvas,
@@ -884,12 +811,8 @@ impl ScoreCache {
         top: i32,
         min_overlap: u32,
     ) -> Option<Score> {
-        if let Some(&cached) = self.entries.get(&top) {
-            return cached;
-        }
-        let score = canvas.cost_at(ladder, top, min_overlap);
-        self.entries.insert(top, score);
-        score
+        self.window(canvas, ladder, &[top], min_overlap, EDGE_MIN_COMPARABLE_ROWS)
+            .first().map(|&(cost, _, used)| Score { cost, used })
     }
 }
 
@@ -953,6 +876,13 @@ pub(super) trait PlacementEngine {
     /// (possibly negative); `rect` is where the pixel canvas actually put it
     /// after any prepend.
     fn commit(&mut self, rect: ViewportRect, requested_top: i32, frame: &dyn RgbSource);
+
+    /// A sideways placement changes the column described by every vertical bin.
+    fn start_column(&mut self, rect: ViewportRect, top: i32, frame: &dyn RgbSource,
+                    _means: Option<PrebuiltMeans<'_>>) {
+        self.reset();
+        self.commit(rect, top, frame);
+    }
 
     /// Records a frame whose canvas position is *known* rather than matched — an
     /// edit-mode geometry change.
@@ -1087,8 +1017,6 @@ pub(super) struct WindowedEdgeMatcher {
     trend: f64,
     /// Rows per frame, for the overlap gate.
     frame_rows: u32,
-    /// Row the last `Place` asked for, consumed by `commit`.
-    pending_top: Option<i32>,
     /// The ladder built by the most recent `place`, reused by `commit`.
     ///
     /// Building it costs about half of the per-frame time, and `place` is
@@ -1124,7 +1052,6 @@ fn score_tops(
     ladder: &EdgeLadder,
     tops: &[i32],
     min_overlap: u32,
-    floor: u32,
 ) -> Vec<Option<Score>> {
     let work = tops.len() as u64
         * ladder.scoring_rows.len() as u64
@@ -1135,7 +1062,7 @@ fn score_tops(
     if threads <= 1 || tops.len() < threads * EDGE_PARALLEL_MIN_POSITIONS_PER_THREAD as usize {
         return tops
             .iter()
-            .map(|&top| canvas.cost_at_with_floor(ladder, top, min_overlap, floor))
+            .map(|&top| canvas.score(ladder, top, min_overlap))
             .collect();
     }
     let chunk = tops.len().div_ceil(threads);
@@ -1146,7 +1073,7 @@ fn score_tops(
                 scope.spawn(move || {
                     chunk
                         .iter()
-                        .map(|&top| canvas.cost_at_with_floor(ladder, top, min_overlap, floor))
+                        .map(|&top| canvas.score(ladder, top, min_overlap))
                         .collect::<Vec<_>>()
                 })
             })
@@ -1165,49 +1092,6 @@ impl WindowedEdgeMatcher {
             axis,
             ..Self::default()
         }
-    }
-
-    /// Scores `tops` through the per-call cache, parallelising the misses.
-    ///
-    /// The cache is keyed by position and the window's inputs are fixed, so a
-    /// stage may re-*judge* a position another stage already scored; only the
-    /// computation is shared. Returns `(cost, top, used)` in ascending `top`
-    /// order, exactly as the previous in-order loops did.
-    fn window_costs(
-        &self,
-        cache: &mut ScoreCache,
-        ladder: &EdgeLadder,
-        tops: &[i32],
-        min_overlap: u32,
-        floor: u32,
-    ) -> Vec<(f64, i32, u32)> {
-        let Some(canvas) = self.canvas.as_ref() else {
-            return Vec::new();
-        };
-        let mut scores: Vec<Option<Score>> = Vec::with_capacity(tops.len());
-        let mut missing: Vec<usize> = Vec::new();
-        for (index, &top) in tops.iter().enumerate() {
-            match cache.lookup(top) {
-                Some(score) => scores.push(score),
-                None => {
-                    scores.push(None);
-                    missing.push(index);
-                }
-            }
-        }
-        if !missing.is_empty() {
-            let missing_tops: Vec<i32> = missing.iter().map(|&index| tops[index]).collect();
-            let scored = score_tops(canvas, ladder, &missing_tops, min_overlap, floor);
-            for (&index, score) in missing.iter().zip(scored) {
-                cache.insert(tops[index], score);
-                scores[index] = score;
-            }
-        }
-        scores
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, score)| score.map(|score| (score.cost, tops[index], score.used)))
-            .collect()
     }
 
     /// Scores an annulus around `centre`: positions with `inner < |top - centre|
@@ -1235,9 +1119,9 @@ impl WindowedEdgeMatcher {
     ) -> DecideOutcome {
         let lo = (centre - outer).max(bounds.0);
         let hi = (centre + outer).min(bounds.1);
-        if self.canvas.is_none() {
+        let Some(canvas) = &self.canvas else {
             return DecideOutcome::Reject(RejectReason::Uninitialised);
-        }
+        };
         if lo > hi {
             return DecideOutcome::Reject(RejectReason::NoCandidate);
         }
@@ -1254,13 +1138,7 @@ impl WindowedEdgeMatcher {
             }
             tops.push(top);
         }
-        let costs = self.window_costs(
-            cache,
-            ladder,
-            &tops,
-            min_overlap,
-            EDGE_MIN_COMPARABLE_ROWS,
-        );
+        let costs = cache.window(canvas, ladder, &tops, min_overlap, EDGE_MIN_COMPARABLE_ROWS);
         self.decide_from_costs(costs, tie_centre, request, ladder)
     }
 
@@ -1278,21 +1156,15 @@ impl WindowedEdgeMatcher {
         centre: i32,
         request: &PlacementRequest<'_>,
     ) -> DecideOutcome {
-        if self.canvas.is_none() {
+        let Some(canvas) = &self.canvas else {
             return DecideOutcome::Reject(RejectReason::Uninitialised);
-        }
+        };
         if lo > hi {
             return DecideOutcome::Reject(RejectReason::NoCandidate);
         }
         let min_overlap = minimum_overlap(ladder.rows(), ladder.rows()).max(1);
         let tops: Vec<i32> = (lo..=hi).collect();
-        let costs = self.window_costs(
-            cache,
-            ladder,
-            &tops,
-            min_overlap,
-            EDGE_MIN_COMPARABLE_ROWS,
-        );
+        let costs = cache.window(canvas, ladder, &tops, min_overlap, EDGE_MIN_COMPARABLE_ROWS);
         // `centre` is the best available "where should this be" estimate for
         // this pass: the impulse window centres on the prediction, the
         // horizontal window on the previous frame (ties then prefer the
@@ -1316,8 +1188,10 @@ impl WindowedEdgeMatcher {
             return DecideOutcome::Reject(RejectReason::InsufficientEvidence);
         }
 
-        costs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let (best_cost, best_top, _) = costs[0];
+        // Stable minima keep the first (lowest top) on exact ties. Sorting
+        // the rest can only matter for basin suppression among close rivals.
+        let &(best_cost, best_top, best_used) = costs.iter()
+            .min_by(|a, b| a.0.total_cmp(&b.0)).expect("at least four candidates");
         // The runner-up is the cheapest candidate outside the winner's basin.
         //
         // Skipping only `EDGE_ADJACENT_ROWS` rows finds the shoulder of the
@@ -1329,33 +1203,9 @@ impl WindowedEdgeMatcher {
         let basin = self.basin_rows();
         let second = costs
             .iter()
-            .find(|(_, top, _)| (top - best_top).abs() > basin)
+            .filter(|(_, top, _)| (top - best_top).abs() > basin)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|&(cost, top, _)| (top, cost));
-        // The other places that match about as well as the winner.
-        //
-        // "About as well" is the same relative test as the runner-up ratio —
-        // cost within `EDGE_MIN_SECOND_OVER_BEST` of the winner — so one
-        // definition decides both whether the frame is ambiguous and which
-        // positions compete for it. An absolute margin here used to count a
-        // position 20x worse than a near-perfect winner as an equal answer.
-        //
-        // Periodic content is why this exists: a card grid repeats every 235
-        // rows inside a 700-row viewport, so several offsets score the same,
-        // and the ratio alone cannot say which one the scroll meant. The
-        // offsets are collected here and the tie is broken on pixels below.
-        let mut rival_tops: Vec<i32> = Vec::new();
-        for (cost, top, _) in &costs {
-            if *cost > best_cost * EDGE_MIN_SECOND_OVER_BEST {
-                break;
-            }
-            if (top - best_top).abs() <= basin {
-                continue;
-            }
-            if rival_tops.iter().any(|kept| (kept - top).abs() <= basin) {
-                continue;
-            }
-            rival_tops.push(*top);
-        }
         // How far ahead the winner is of the next distinct answer.
         //
         // This is what separates "the winner is genuinely the one" from
@@ -1379,13 +1229,12 @@ impl WindowedEdgeMatcher {
         if crate::trace::edge_gate_trace_enabled() {
             crate::trace_log!(
                 "stitch: edge gate n={} window={}..={} best={best_cost:.4}@{best_top} used={} \
-                 second={second_cost:?} rivals={} second_over_best={second_over_best:.2} \
+                 second={second_cost:?} second_over_best={second_over_best:.2} \
                  max_accept={EDGE_MAX_ACCEPT_COST}",
                 costs.len(),
                 costs.iter().map(|c| c.1).min().unwrap_or(0),
                 costs.iter().map(|c| c.1).max().unwrap_or(0),
-                costs[0].2,
-                rival_tops.len()
+                best_used
             );
         }
 
@@ -1428,20 +1277,23 @@ impl WindowedEdgeMatcher {
         // its colour difference against the pixel canvas is acceptable. If
         // more than one survives, the nearest wins; if none does, the
         // structural tie was a coincidence and the frame is refused.
+        costs.retain(|&(cost, _, _)| cost <= best_cost * EDGE_MIN_SECOND_OVER_BEST);
+        let window_used = costs.iter().map(|c| c.2).max().unwrap_or(best_used);
         let ambiguous = second_over_best < EDGE_MIN_SECOND_OVER_BEST;
-        let chosen = if ambiguous {
-            let target = centre;
-            let candidates: Vec<i32> =
-                std::iter::once(best_top).chain(rival_tops.iter().copied()).collect();
-            let survivors: Vec<i32> = candidates
-                .iter()
-                .copied()
-                .filter(|&top| {
-                    self.colour_cost_at(request, top)
-                        .is_some_and(|colour| colour <= EDGE_MAX_COLOUR_DIFFERENCE)
-                })
-                .collect();
-            let Some(&first) = survivors.first() else {
+        let (chosen_cost, chosen, chosen_used) = if ambiguous {
+            costs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut basins: Vec<i32> = Vec::new();
+            let pick = costs.iter().copied().filter(|&(_, top, _)| {
+                // Suppress neighbours even when this basin fails colour:
+                // each peak gets exactly one pixel check.
+                if basins.iter().any(|&kept| (kept - top).abs() <= basin) {
+                    return false;
+                }
+                basins.push(top);
+                self.colour_cost_at(request, top)
+                    .is_some_and(|colour| colour <= EDGE_MAX_COLOUR_DIFFERENCE)
+            }).min_by_key(|&(_, top, _)| top.abs_diff(centre));
+            let Some(pick) = pick else {
                 if crate::trace::edge_gate_trace_enabled() {
                     crate::trace_log!(
                         "stitch: ambiguous (second/best={second_over_best:.2}) but no \
@@ -1450,70 +1302,36 @@ impl WindowedEdgeMatcher {
                 }
                 return DecideOutcome::Reject(RejectReason::Ambiguous);
             };
-            let pick = survivors.iter().fold(first, |best, &top| {
-                if (top - target).abs() < (best - target).abs() {
-                    top
-                } else {
-                    best
-                }
-            });
             if crate::trace::edge_gate_trace_enabled() {
                 crate::trace_log!(
-                    "stitch: ambiguous (second/best={second_over_best:.2}), {} of {} \
-                     candidates pass the colour check, choosing nearest: {pick} (target {target})",
-                    survivors.len(),
-                    candidates.len()
+                    "stitch: ambiguous (second/best={second_over_best:.2}), {} basins, \
+                     choosing nearest: {} (target {centre})", basins.len(), pick.1
                 );
             }
             pick
         } else {
-            best_top
-        };
-
-        // Every acceptance is verified against the real pixels, not only the
-        // ties. The ladder is colour-blind, and that blindness can be exploited
-        // by content whose *structure* repeats with different colours:
-        // measured, a fabricated canvas produced a confident-looking
-        // structural match (0.073 with a 1.82x runner-up) whose pixels matched
-        // nothing. The confident fake and the genuine tie are the same failure
-        // wearing two different ratios.
-        // `None` means the two do not overlap in the pixel canvas, so there is
-        // nothing to compare: the placement rests on structure alone. That is
-        // acceptable for a confident winner, and it is not for a tie — the
-        // tie-break above requires positive colour evidence, which is why it
-        // drops unverifiable candidates instead of keeping them.
-        match self.colour_cost_at(request, chosen) {
-            Some(colour) if colour > EDGE_MAX_COLOUR_DIFFERENCE => {
-                if crate::trace::edge_gate_trace_enabled() {
-                    crate::trace_log!(
-                        "stitch: placement {chosen} rejected on colour: mean \
-                         difference {colour:.1}"
-                    );
-                }
+            // Structure alone can settle a confident local match if there
+            // are no colour samples. A tie above needs positive evidence.
+            if self.colour_cost_at(request, best_top)
+                .is_some_and(|colour| colour > EDGE_MAX_COLOUR_DIFFERENCE)
+            {
+                crate::trace_log!("stitch: placement {best_top} rejected on colour");
                 return DecideOutcome::Reject(RejectReason::NoCandidate);
             }
-            None => {
-                if crate::trace::edge_gate_trace_enabled() {
-                    crate::trace_log!(
-                        "stitch: placement {chosen} not colour-verified (no overlapping \
-                         canvas rows)"
-                    );
-                }
-            }
-            Some(_) => {}
-        }
+            (best_cost, best_top, best_used)
+        };
 
         // Thin evidence cannot lean on a mean colour difference that is larger
         // than the page's whole tone range. The boundary *directions* can still
         // tell a correct offset from a tone-swapped one at the same cost.
-        if costs[0].2 <= EDGE_SIGN_CHECK_MAX_USED
+        if best_used <= EDGE_SIGN_CHECK_MAX_USED
             && !self.boundary_directions_agree(request, ladder, chosen)
         {
             if crate::trace::edge_gate_trace_enabled() {
                 crate::trace_log!(
                     "stitch: placement {chosen} rejected: boundary directions disagree \
                      (used={})",
-                    costs[0].2
+                    best_used
                 );
             }
             return DecideOutcome::Reject(RejectReason::NoCandidate);
@@ -1521,24 +1339,6 @@ impl WindowedEdgeMatcher {
 
         // Report the cost of the position actually accepted: the tie-break may
         // have picked a rival, and `best_cost` belongs to a different offset.
-        let (chosen_cost, chosen_used) = costs
-            .iter()
-            .find(|(_, top, _)| *top == chosen)
-            .map_or((best_cost, 0), |(cost, _, used)| (*cost, *used));
-        // Relative completeness, measured against what this window could
-        // explain: the winner must use as many of the frame's boundary rows as
-        // any plausible candidate does. A comb canvas (steps taller than the
-        // box leave holes) caps every candidate alike, and a jump at the canvas
-        // edge legitimately reads only part of the frame — those are not
-        // missing evidence. A dense frame reading a sliver while a rival reads
-        // it whole is a coincidental match, and is refused.
-        let plausible = EDGE_MIN_SECOND_OVER_BEST;
-        let window_used = costs
-            .iter()
-            .filter(|&&(cost, _, _)| cost <= best_cost * plausible)
-            .map(|&(_, _, used)| used)
-            .max()
-            .unwrap_or(chosen_used);
         DecideOutcome::Accept {
             top: chosen,
             cost: chosen_cost,
@@ -1762,8 +1562,8 @@ impl WindowedEdgeMatcher {
         }
         let rows = ladder.rows() as i32;
         let min_overlap = minimum_overlap(ladder.rows(), ladder.rows()).max(1) as i32;
-        let lo = canvas.filled_lo - rows + min_overlap;
-        let hi = canvas.filled_hi + 1 - min_overlap;
+        let lo = canvas.origin_row - rows + min_overlap;
+        let hi = canvas.end_row() - min_overlap;
         (lo <= hi).then_some((lo, hi))
     }
 
@@ -1906,6 +1706,7 @@ impl WindowedEdgeMatcher {
     /// 0.0000) still refuses.
     fn thin_continuation(
         &self,
+        cache: &mut ScoreCache,
         ladder: &EdgeLadder,
         request: &PlacementRequest<'_>,
         tie_centre: i32,
@@ -1925,13 +1726,7 @@ impl WindowedEdgeMatcher {
         }
         let min_overlap = minimum_overlap(ladder.rows(), ladder.rows()).max(1);
         let tops: Vec<i32> = (lo..=hi).collect();
-        let mut costs: Vec<(f64, i32, u32)> = score_tops(canvas, ladder, &tops, min_overlap, 1)
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, score)| {
-                score.map(|score| (score.cost, tops[index], score.used))
-            })
-            .collect();
+        let costs = cache.window(canvas, ladder, &tops, min_overlap, 1);
         if costs.len() < 4 {
             return None;
         }
@@ -1945,24 +1740,13 @@ impl WindowedEdgeMatcher {
         // Cost first, then continuity: with thin evidence a repeated page can
         // offer several perfect offsets and only the expected step can tell
         // them apart.
-        costs.sort_by(|a, b| {
-            a.0.total_cmp(&b.0)
-                .then_with(|| (a.1 - tie_centre).abs().cmp(&(b.1 - tie_centre).abs()))
-        });
-        let (best_cost, best_top, _) = costs[0];
-        // A fact, not a fit.
-        if best_cost > 0.0 {
-            return None;
-        }
+        let mut perfect = costs.iter().filter(|c| c.0 == 0.0).map(|c| c.1);
+        let best_top = perfect.clone().min_by_key(|top| top.abs_diff(tie_centre))?;
         if (best_top - pos).abs() > reach {
             return None;
         }
         let basin = self.basin_rows();
-        let second = costs
-            .iter()
-            .find(|(_, top, _)| (top - best_top).abs() > basin)
-            .map(|&(cost, top, _)| (top, cost));
-        if second.is_some_and(|(_, cost)| cost <= 0.0) {
+        if perfect.any(|top| (top - best_top).abs() > basin) {
             return None;
         }
         // The pixels have to corroborate the placement *exactly*. One
@@ -1975,7 +1759,7 @@ impl WindowedEdgeMatcher {
             Some(colour) if colour <= EDGE_THIN_MAX_COLOUR_DIFFERENCE => {}
             _ => return None,
         }
-        Some((best_top, best_cost))
+        Some((best_top, 0.0))
     }
 
     /// The gain a ladder built for `frame` must use.
@@ -2013,7 +1797,6 @@ impl WindowedEdgeMatcher {
         let pos = self.pos.unwrap_or(top);
         let delta = top - pos;
         let overlap = self.frame_rows.saturating_sub(delta.unsigned_abs());
-        self.pending_top = Some(top);
         let (rect, direction, delta_x, delta_y) = match self.axis {
             SearchAxis::Vertical => (
                 ViewportRect {
@@ -2086,16 +1869,10 @@ impl PlacementEngine for WindowedEdgeMatcher {
         // The descriptor comes from the caller when it accumulated the bins
         // during conversion, and from the frame otherwise. Either way the gain
         // is applied here: a ladder must share the canvas's scale.
-        let prebuilt = request.prebuilt_means.filter(|prebuilt| {
-            prebuilt.along == request.frame.height()
-                && Some(prebuilt.layout) == BinLayout::for_across(request.frame.width())
-                && prebuilt.means.len() == prebuilt.along as usize * prebuilt.layout.bins() as usize
-        });
+        let prebuilt = request.prebuilt_means.filter(|means| means.fits(request.frame));
         let gain = self.effective_gain(request.frame);
         let ladder = match prebuilt {
-            Some(prebuilt) => {
-                EdgeLadder::from_means(prebuilt.means, prebuilt.along, prebuilt.layout, gain)
-            }
+            Some(prebuilt) => prebuilt.ladder(gain),
             None => match EdgeLadder::from_source(request.frame, gain) {
                 Some(ladder) => ladder,
                 None => return EngineDecision::Reject { reason: RejectReason::Invalid },
@@ -2110,7 +1887,11 @@ impl PlacementEngine for WindowedEdgeMatcher {
             }
         }
         if ladder.scoring_rows.is_empty() {
-            // Uniform content: there is nothing to compare and no honest answer.
+            // Equal luminance need not mean equal RGB. A full overlap scan is
+            // more expensive than the vertical index, so use it only here.
+            if let Some(delta) = exact::translation(request, self.axis) {
+                return self.accept(request, ladder, pos + delta, 0.0);
+            }
             return EngineDecision::Reject { reason: RejectReason::NoBoundaries };
         }
 
@@ -2230,7 +2011,7 @@ impl PlacementEngine for WindowedEdgeMatcher {
         // floor (a nearly blank page). A perfect, pixel-exact, strictly unique
         // answer near the predicted step is still an answer; see
         // `thin_continuation`.
-        if let Some((top, cost)) = self.thin_continuation(&ladder, request, predicted_top) {
+        if let Some((top, cost)) = self.thin_continuation(&mut cache, &ladder, request, predicted_top) {
             return self.accept(request, ladder, top, cost);
         }
 
@@ -2242,6 +2023,24 @@ impl PlacementEngine for WindowedEdgeMatcher {
 
     fn commit(&mut self, _rect: ViewportRect, requested_top: i32, frame: &dyn RgbSource) {
         self.write_committed(requested_top, frame, true);
+    }
+
+    fn start_column(&mut self, rect: ViewportRect, top: i32, frame: &dyn RgbSource,
+                    means: Option<PrebuiltMeans<'_>>) {
+        self.reset();
+        if let Some(means) = means.filter(|m| m.fits(frame)) {
+            // The scale is always calibrated on dense pixels, even when the
+            // ladder itself uses pooled means.
+            let peak = if means.layout.bin_width >= EDGE_POOL_MIN_BIN_WIDTH {
+                EdgeLadder::peak_delta(frame)
+            } else {
+                means.peak()
+            };
+            self.session_gain = EdgeLadder::gain_for_peak(peak);
+            self.gain_decided = peak > 0.0;
+            self.pending_ladder = Some(means.ladder(self.session_gain));
+        }
+        self.commit(rect, top, frame);
     }
 
     fn commit_known_step(&mut self, _rect: ViewportRect, requested_top: i32, frame: &dyn RgbSource) {
@@ -2344,13 +2143,12 @@ impl WindowedEdgeMatcher {
             },
         };
         let Some(canvas) = self.canvas.as_mut() else {
-            let mut canvas = EdgeCanvas::new(ladder.bins, 0);
+            let mut canvas = EdgeCanvas::new(ladder.bins);
             canvas.write(requested_top, &ladder);
             self.frame_rows = ladder.rows();
             self.canvas = Some(canvas);
             self.pos = Some(requested_top);
             self.anchor = Some(requested_top);
-            self.pending_top = None;
             return;
         };
         if ladder.bins != canvas.bins {
@@ -2379,7 +2177,6 @@ impl WindowedEdgeMatcher {
                 self.last_delta = Some(delta);
             }
         }
-        self.pending_top = None;
         self.last_committed_ladder = Some(ladder);
     }
 }
@@ -2449,12 +2246,30 @@ pub(super) fn place_horizontally(
         };
     }
 
-    let gain = EdgeLadder::session_gain_on(frame, SearchAxis::Horizontal);
-    let Some(frame_ladder) = EdgeLadder::from_source_on(frame, gain, SearchAxis::Horizontal)
-    else {
+    let request = PlacementRequest {
+        stitched,
+        previous_rect,
+        frame,
+        search_direction: direction,
+        prebuilt_means: None,
+    };
+    if let Some(delta) = exact::translation(&request, SearchAxis::Horizontal)
+        .filter(|&d| forward.is_none_or(|right| right == (d > 0)))
+    {
+        return horizontal_placement(previous_rect, previous_x + delta, 0.0);
+    }
+    let Some(layout) = BinLayout::for_across(height) else {
         return EngineDecision::Reject {
             reason: RejectReason::Invalid,
         };
+    };
+    let dense = layout.column_means(frame, true);
+    let means = PrebuiltMeans { along: width, layout, means: &dense };
+    let gain = EdgeLadder::gain_for_peak(means.peak());
+    let frame_ladder = if layout.bin_width >= EDGE_POOL_MIN_BIN_WIDTH {
+        EdgeLadder::from_means(&layout.column_means(frame, false), width, layout, gain)
+    } else {
+        means.ladder(gain)
     };
     if frame_ladder.scoring_rows().is_empty() {
         // Uniform content along the axis: there is nothing to compare.
@@ -2469,18 +2284,13 @@ pub(super) fn place_horizontally(
         (strip_right - strip_x) as u32,
         (strip_bottom - strip_y) as u32,
     );
-    let Some(strip_ladder) = EdgeLadder::from_source_on(&strip, gain, SearchAxis::Horizontal)
-    else {
-        return EngineDecision::Reject {
-            reason: RejectReason::Invalid,
-        };
-    };
-    if strip_ladder.bins() != frame_ladder.bins() {
+    if strip.height() != height || strip.width() != width {
         return EngineDecision::Reject {
             reason: RejectReason::Invalid,
         };
     }
-    let mut canvas = EdgeCanvas::new(strip_ladder.bins(), strip_x);
+    let strip_ladder = EdgeLadder::from_means(&layout.column_means(&strip, false), width, layout, gain);
+    let mut canvas = EdgeCanvas::new(strip_ladder.bins());
     canvas.write(strip_x, &strip_ladder);
 
     // Candidates stay within one frame width of the previous position: further
@@ -2501,13 +2311,6 @@ pub(super) fn place_horizontally(
     // window is not part of the horizontal axis (recovery belongs to the axis
     // the capture is on).
     matcher.frame_rows = width;
-    let request = PlacementRequest {
-        stitched,
-        previous_rect,
-        frame,
-        search_direction: direction,
-        prebuilt_means: None,
-    };
     let mut cache = ScoreCache::default();
     match matcher.decide(
         &mut cache,
@@ -2517,29 +2320,22 @@ pub(super) fn place_horizontally(
         previous_x,
         &request,
     ) {
-        DecideOutcome::Accept { top, cost, .. } => {
-            let delta = top - previous_x;
-            EngineDecision::Place {
-                rect: ViewportRect {
-                    x: top,
-                    y: previous_y,
-                    width: previous_rect.width,
-                    height: previous_rect.height,
-                },
-                match_info: FrameMatch {
-                    direction: if delta < 0 {
-                        AppendDirection::Left
-                    } else {
-                        AppendDirection::Right
-                    },
-                    overlap: width.saturating_sub(delta.unsigned_abs()),
-                    delta_x: delta,
-                    delta_y: 0,
-                    score: cost,
-                },
-            }
-        }
+        DecideOutcome::Accept { top, cost, .. } => horizontal_placement(previous_rect, top, cost),
         DecideOutcome::Reject(reason) => EngineDecision::Reject { reason },
+    }
+}
+
+fn horizontal_placement(previous: ViewportRect, top: i32, score: f64) -> EngineDecision {
+    let delta = top - previous.x;
+    EngineDecision::Place {
+        rect: ViewportRect { x: top, ..previous },
+        match_info: FrameMatch {
+            direction: if delta < 0 { AppendDirection::Left } else { AppendDirection::Right },
+            overlap: previous.width.saturating_sub(delta.unsigned_abs()),
+            delta_x: delta,
+            delta_y: 0,
+            score,
+        },
     }
 }
 
@@ -3083,7 +2879,7 @@ mod tests {
         let ga = EdgeLadder::session_gain(&a);
         let la = EdgeLadder::from_source(&a, ga).unwrap();
         let lb = EdgeLadder::from_source(&b, ga).unwrap();
-        let mut canvas = EdgeCanvas::new(la.bins, 0);
+        let mut canvas = EdgeCanvas::new(la.bins);
         canvas.write(0, &la);
 
         let truth = canvas.cost_at(&lb, 17, 1).unwrap().cost;
@@ -3750,7 +3546,7 @@ mod tests {
         let ladder =
             EdgeLadder::from_source(&far, EdgeLadder::session_gain(&far)).unwrap();
         assert!(
-            engine.thin_continuation(&ladder, &req, 80).is_none(),
+            engine.thin_continuation(&mut ScoreCache::default(), &ladder, &req, 80).is_none(),
             "thin evidence needs most of the frame to overlap"
         );
 
@@ -3879,6 +3675,107 @@ mod tests {
             height,
             stride,
             data,
+        }
+    }
+
+    #[test]
+    fn exact_overlap_checks_off_line_pixels_and_coverage_before_placement() {
+        let mut canvas = StitchedFrame::from_first_frame(&page_crop(0, 0, 240, 60));
+        let rect = ViewportRect { x: 0, y: 0, width: 240, height: 60 };
+        let mut moved = page_crop(30, 0, 240, 60);
+        let shift = |stitched: &StitchedFrame, frame: &RgbFrame| {
+            let request = PlacementRequest {
+                stitched, previous_rect: rect, frame, search_direction: None, prebuilt_means: None,
+            };
+            exact::translation(&request, SearchAxis::Horizontal)
+        };
+        assert_eq!(shift(&canvas, &moved), Some(30));
+        // A late repaint well away from the projected row defeats the exact
+        // proof. The tolerant matcher can still resolve this frame.
+        let last = 59 * moved.stride as usize + 209 * 3 + 2;
+        moved.data[last] ^= 1;
+        assert_eq!(shift(&canvas, &moved), None);
+        let EngineDecision::Place { match_info, .. } = place_horizontally(&canvas, rect, &moved, None)
+            else { panic!("a one-pixel repaint must allow a horizontal match") };
+        assert_eq!(match_info.delta_x, 30);
+        moved.data[last] ^= 1;
+        canvas.row_coverage = vec![RowCoverage::Full; 60];
+        canvas.row_coverage[59] = RowCoverage::Spans(vec![(0, 239)]);
+        assert_eq!(shift(&canvas, &moved), None);
+    }
+
+    #[test]
+    fn raster_column_means_match_transposed_rows_including_pooled_remainders() {
+        for height in [1, 41, 253, 3415, 3841] {
+            let frame = page_crop(7, 19, 67, height);
+            let layout = BinLayout::for_across(height).unwrap();
+            for dense in [true, false] {
+                let means = layout.column_means(&frame, dense);
+                let mut expected = vec![0.0; layout.bins as usize];
+                for x in 0..frame.width {
+                    let line: Vec<_> = (0..height).flat_map(|y| frame.pixel_rgb(x, y)).collect();
+                    if dense {
+                        layout.dense_means_into(&line, &mut expected);
+                    } else {
+                        layout.means_into(&line, &mut expected);
+                    }
+                    let start = x as usize * expected.len();
+                    assert_eq!(&means[start..start + expected.len()], expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_scores_match_scalar_distance_across_gaps_and_negative_tops() {
+        let layout = BinLayout::for_across(W).unwrap();
+        let make = |seed: u32| {
+            let means: Vec<_> = (0..311 * layout.bins)
+                .map(|i| ((i.wrapping_mul(0x9e37_79b1 ^ seed).rotate_left(i % 17) >> 16) % 53) as f32)
+                .collect();
+            let bins = layout.bins as usize;
+            let mut rows = vec![vec![0u8; bins]; 311];
+            for i in bins..means.len() {
+                let d = (means[i] - means[i - bins]).abs();
+                rows[i / bins][i % bins] = match d as u32 { 0..=7 => 0, 8..=25 => 1, _ => 2 };
+            }
+            let ladder = EdgeLadder::from_means(&means, 311, layout, 1.0);
+            assert_eq!(ladder.as_grayscale().2, rows.iter().flatten().map(|b| b * 85).collect::<Vec<_>>());
+            (ladder, rows)
+        };
+        let (src, a) = make(31);
+        let (dst, b) = make(47);
+        let mut canvas = EdgeCanvas::new(layout.bins);
+        canvas.write(190, &dst);
+        canvas.write(-150, &dst);
+        let mass = |row: &[u8]| row.iter().filter(|&&v| v != 0).count() as u32;
+        let mut rows: Vec<_> = (1..311).collect();
+        rows.sort_by_key(|&i| std::cmp::Reverse(mass(&a[i])));
+        rows.truncate(192);
+        let mut cache = ScoreCache::default();
+        for (lo, hi, floor) in [(-80, 30, 3), (-450, 490, 3), (-450, 490, 1)] {
+            let tops: Vec<i32> = (lo..=hi).collect();
+            let mut expected = Vec::new();
+            for &top in &tops {
+                let mut diff = 0u32;
+                let mut total = 0;
+                let mut used = 0;
+                for &i in &rows {
+                    let y = top + i as i32;
+                    let j = match y {
+                        -150..=160 => y + 150,
+                        190..=500 => y - 190,
+                        _ => continue,
+                    } as usize;
+                    used += 1;
+                    total += mass(&a[i]) + mass(&b[j]);
+                    for (x, &y) in a[i].iter().zip(&b[j]) { diff += u32::from(x.abs_diff(y)); }
+                }
+                if used >= floor {
+                    expected.push((f64::from(diff) / f64::from(total) / 2.0, top, used));
+                }
+            }
+            assert_eq!(cache.window(&canvas, &src, &tops, 1, floor), expected);
         }
     }
 

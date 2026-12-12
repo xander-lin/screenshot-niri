@@ -914,7 +914,7 @@ impl RawStitcher {
         let horizontal = placed_axis == SearchAxis::Horizontal;
         let Some(applied) = self.apply_placement(
             previous_rect,
-            prepared.active(),
+            &prepared,
             candidate_rect,
             match_info,
             horizontal,
@@ -1185,11 +1185,12 @@ impl RawStitcher {
     fn apply_placement(
         &mut self,
         previous_rect: ViewportRect,
-        active: &RgbFrame,
+        prepared: &PreparedFrame,
         candidate_rect: ViewportRect,
         match_info: FrameMatch,
         horizontal: bool,
     ) -> Result<Option<AppliedPlacement>, Box<dyn Error>> {
+        let active = prepared.active();
         let profile_enabled = cfg!(test) || crate::trace::trace_profile_enabled();
         if let Some(recovery) =
             self.find_dirty_overlap_recovery(previous_rect, active, match_info)
@@ -1229,13 +1230,12 @@ impl RawStitcher {
             // the new column against the old one and refuse. Re-seed from the
             // frame the horizontal matcher just verified against the pixel
             // canvas.
-            self.engine.reset();
             // `applied` is a canvas row; the engine's rows are page rows, which
             // the current origin maps onto it. Setting the origin to zero here
             // was only correct while the canvas had never grown upward.
             let engine_top = applied.y + self.canvas_origin;
             self.last_engine_top = Some(engine_top);
-            self.engine.commit(applied, engine_top, active);
+            self.engine.start_column(applied, engine_top, active, prepared.prebuilt());
         } else {
             self.last_engine_top = Some(candidate_rect.y);
             self.canvas_origin = candidate_rect.y - applied.y;
@@ -5348,6 +5348,54 @@ mod tests {
         }
         // Whatever it decided, no canvas row may claim content it did not see.
         assert_canvas_is_page(&stitcher, &page);
+    }
+
+    // Both colours have luminance 11550/256. A grayscale edge map is empty,
+    // but the order of the RGB runs distinguishes every step on both axes.
+    #[cfg(not(feature = "stitch-legacy"))]
+    #[test]
+    fn equal_luminance_colours_survive_a_reversal_on_either_axis() {
+        let pixel = |i: u32| {
+            if i.wrapping_mul(0x9e3779b9).rotate_left(i % 29) & 1 == 0 {
+                [150, 0, 0]
+            } else {
+                [0, 77, 0]
+            }
+        };
+        for horizontal in [false, true] {
+            let hint = if horizontal { LongDirection::Right } else { LongDirection::Down };
+            let mut stitcher = RawStitcher::new();
+            let mut last = 40;
+            for top in [40, 63, 24, 0, 31] {
+                let mut data = Vec::new();
+                for y in 0..96 {
+                    for x in 0..96 {
+                        data.extend(pixel(top + if horizontal { x } else { y }));
+                    }
+                }
+                let frame = RgbFrame { width: 96, height: 96, stride: 288, data };
+                let result = stitcher.push_frame(frame, Some(hint)).unwrap();
+                if top == 40 {
+                    assert_eq!(result, PushResult::Initialized);
+                } else {
+                    let PushResult::Accepted { match_info } = result else {
+                        panic!("{hint:?} at {top}: {result:?}");
+                    };
+                    let step = top as i32 - last;
+                    let expected = if horizontal { (step, 0) } else { (0, step) };
+                    assert_eq!((match_info.delta_x, match_info.delta_y), expected);
+                }
+                last = top as i32;
+            }
+            let canvas = stitcher.finish().unwrap();
+            let size = if horizontal { (159, 96) } else { (96, 159) };
+            assert_eq!((canvas.width, canvas.height), size);
+            for y in 0..canvas.height {
+                for x in 0..canvas.width {
+                    assert_eq!(canvas.pixel(x, y), Some(pixel(if horizontal { x } else { y })));
+                }
+            }
+        }
     }
 
     #[test]
