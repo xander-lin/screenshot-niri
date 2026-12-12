@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "screenshot-rs-rebuild"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
  "lz4_flex",
