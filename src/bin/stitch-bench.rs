@@ -3,7 +3,7 @@
 //! Two modes, both reporting the same numbers:
 //!
 //!     stitch-bench --dir DIR              # replay a captured corpus
-//!     stitch-bench --synthetic WxHxN      # a deterministic scrolling page
+//!     stitch-bench --synthetic WxHxN [--horizontal]  # a deterministic scrolling page
 //!
 //! `--step PIXELS` sets how far the synthetic page moves per frame (default
 //! 40). It is not cosmetic: the step decides how much new canvas each frame
@@ -118,15 +118,16 @@ fn corpus(dir: &Path) -> Result<Vec<BenchFrame>, Box<dyn std::error::Error>> {
 /// The content has to be a genuine scroll of one page: a page that is not
 /// shifted produces refusals, and the profile would then measure the rejection
 /// path instead of the placement path.
-fn synthetic_page(width: u32, height: u32, count: u32, step: u32) -> Vec<Image> {
+fn synthetic_page(width: u32, height: u32, count: u32, step: u32, horizontal: bool) -> Vec<Image> {
     // Tall enough that no frame wraps back onto content it has already shown:
     // a wrapped page repeats, the stitcher correctly refuses the repeat, and the
     // profile would then measure the refusal path.
-    let page_height = height + step * (count + 2);
-    let mut page = vec![0u8; (width as usize) * (page_height as usize) * 4];
+    let (across, along) = if horizontal { (height, width) } else { (width, height) };
+    let page_height = along + step * (count + 2);
+    let mut page = vec![0u8; (across as usize) * (page_height as usize) * 4];
     for y in 0..page_height {
-        for x in 0..width {
-            let pixel = ((y as usize) * (width as usize) + x as usize) * 4;
+        for x in 0..across {
+            let pixel = ((y as usize) * (across as usize) + x as usize) * 4;
             // Horizontal banding plus per-line marks: text-like, so it packs and
             // matches the way a real page does.
             //
@@ -147,11 +148,18 @@ fn synthetic_page(width: u32, height: u32, count: u32, step: u32) -> Vec<Image> 
         .map(|index| {
             let top = index * step;
             let mut data = vec![0u8; (width as usize) * (height as usize) * 4];
-            for row in 0..height as usize {
-                let source = ((top as usize + row) * width as usize) * 4;
-                let destination = row * width as usize * 4;
-                data[destination..destination + width as usize * 4]
-                    .copy_from_slice(&page[source..source + width as usize * 4]);
+            let start = top as usize * across as usize * 4;
+            let crop = &page[start..start + data.len()];
+            if horizontal {
+                // Transpose before timing: the same page, step and evidence on either axis.
+                for (i, pixel) in crop.as_chunks::<4>().0.iter().enumerate() {
+                    let x = i / height as usize;
+                    let y = i % height as usize;
+                    let dst = (y * width as usize + x) * 4;
+                    data[dst..dst + 4].copy_from_slice(pixel);
+                }
+            } else {
+                data.copy_from_slice(crop);
             }
             Image {
                 width,
@@ -318,12 +326,14 @@ fn summarize(label: &str, mut report: Report) {
         report.push.len(),
         report.accepted,
     );
-    println!(
-        "  preview mean {:6.2}  p95 {:6.2}  max {:6.2} ms",
-        mean(&report.preview),
-        percentile(&report.preview, 0.95),
-        percentile(&report.preview, 1.0),
-    );
+    if !report.preview.is_empty() {
+        println!(
+            "  preview mean {:6.2}  p95 {:6.2}  max {:6.2} ms",
+            mean(&report.preview),
+            percentile(&report.preview, 0.95),
+            percentile(&report.preview, 1.0),
+        );
+    }
     println!(
         "  allocations: worst frame {:.2} MB / {}, steady state {:.2} MB / {}",
         report.worst_allocated as f64 / 1e6,
@@ -331,9 +341,11 @@ fn summarize(label: &str, mut report: Report) {
         report.steady_allocated as f64 / 1e6,
         report.steady_allocations,
     );
-    let total = mean(&report.push) + mean(&report.preview);
+    // Only accepted frames have a preview; amortise over the same pushes.
+    let total = mean(&report.push) + report.preview.iter().sum::<f64>() / report.push.len() as f64;
+    let work = if report.preview.is_empty() { "push only" } else { "push + preview" };
     println!(
-        "  UI thread per frame {:.2} ms of a 33.3 ms budget ({:.0}%)",
+        "  {work} per frame {:.2} ms of a 33.3 ms budget ({:.0}%)",
         total,
         total / 33.3 * 100.0,
     );
@@ -387,6 +399,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut directory: Option<PathBuf> = None;
     let mut synthetic: Option<(u32, u32, u32)> = None;
     let mut no_preview = false;
+    let mut horizontal = false;
     // Pixels scrolled per frame. 40 is a fast smooth scroll at 30 fps
     // (1 200 px/s); a wheel notch is ~100 px, a page-down ~900. The step decides
     // how much *new* canvas each frame writes, so it is the one input that moves
@@ -409,6 +422,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ));
             }
             "--no-preview" => no_preview = true,
+            "--horizontal" => horizontal = true,
             "--step" => {
                 step = arguments
                     .next()
@@ -422,7 +436,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--help" | "-h" => {
                 println!(
                     "stitch-bench --dir DIR [--no-preview]\n\
-                     stitch-bench --synthetic WIDTHxHEIGHTxFRAMES [--step PIXELS] [--no-preview]"
+                     stitch-bench --synthetic WIDTHxHEIGHTxFRAMES [--step PIXELS] [--horizontal] [--no-preview]"
                 );
                 return Ok(());
             }
@@ -431,19 +445,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Some((width, height, count)) = synthetic {
-        let frames: Vec<BenchFrame> = synthetic_page(width, height, count, step)
+        if width == 0 || height == 0 || count < 2 {
+            return Err("--synthetic needs positive dimensions and at least two frames".into());
+        }
+        let direction = if horizontal { LongDirection::Right } else { LongDirection::Down };
+        let frames: Vec<BenchFrame> = synthetic_page(width, height, count, step, horizontal)
             .into_iter()
             .map(|image| BenchFrame {
                 image,
                 offset: FrameScreenOffset { x: 0, y: 0 },
-                direction: Some(LongDirection::Down),
+                direction: Some(direction),
             })
             .collect();
         summarize(
-            &format!("{width}x{height} synthetic, {count} frames"),
+            &format!("{width}x{height} synthetic {direction:?}, {count} frames"),
             measure(&frames, !no_preview)?,
         );
         return Ok(());
+    }
+    if horizontal {
+        return Err("--horizontal requires --synthetic; a corpus supplies its own directions".into());
     }
     let directory = directory.ok_or("either --dir or --synthetic is required")?;
     let frames = corpus(&directory)?;
