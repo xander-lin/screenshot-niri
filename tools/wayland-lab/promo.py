@@ -1,11 +1,14 @@
 """Continuous 1080p product walkthrough in the private niri session."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
+import subprocess as sp
 import time
 
 from demo import (TEST_TOOLS, Desktop, build_clients, capture_events, pending_damage_capture,
@@ -15,12 +18,60 @@ SIZE = (1920, 1080)
 FPS = 30
 DOC = '/test-assets/tutorial/controlflow.html'
 PARK = (1903, 1036)
+HOTKEY = Path('/tmp/home/capture-hotkey')
+NOTES = Path('/tmp/home/notes.html')
+
+
+class CaptureUsage:
+    """Sample only the foreground capture, using elapsed wall time for CPU."""
+
+    def __init__(self):
+        self.samples = []
+        self.previous = None
+        self.next_sample = 0
+        self.clock_ticks = os.sysconf('SC_CLK_TCK')
+
+    def sample(self, frame):
+        now = time.monotonic()
+        if now < self.next_sample:
+            return
+        self.next_sample = now + .5
+        cpu = ram = None
+        current = None
+        for proc in Path('/proc').glob('[0-9]*'):
+            try:
+                argv = (proc / 'cmdline').read_bytes().split(b'\0')
+                if argv[0] not in (b'/test-bin/screenshot', b'screenshot') or b'--clipboard-provider' in argv:
+                    continue
+                stat = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
+                ticks = int(stat[11]) + int(stat[12])
+                rss = re.search(r'^VmRSS:\s+(\d+) kB$', (proc / 'status').read_text(), re.M)
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+            if rss is None:
+                continue
+            ram = round(int(rss[1]) / 1024, 1)
+            current = (proc.name, now, ticks)
+            if self.previous and self.previous[0] == proc.name:
+                _, earlier, before = self.previous
+                cpu = round(100 * (ticks - before) / (self.clock_ticks * (now - earlier)), 1)
+            break
+        self.previous = current
+        sample = {'frame': frame, 'cpu': cpu, 'ram': ram}
+        if self.samples and self.samples[-1]['frame'] == frame:
+            self.samples[-1] = sample
+        else:
+            self.samples.append(sample)
 
 
 class Walkthrough(Desktop):
     def __init__(self, filming):
         super().__init__(filming, size=SIZE, fps=FPS, config=TEST_TOOLS / 'wayland-lab/promo.kdl')
-        self.timeline = []
+        self.chapters = []
+        self.hints = []
+        self.clicks = []
+        self.wheel_steps = []
+        self.usage = CaptureUsage()
         self.pointer_position = PARK
         self.env['PATH'] = '/test-bin:' + self.env['PATH']
 
@@ -39,6 +90,17 @@ class Walkthrough(Desktop):
                                           'Run `sh workflow.sh --window --url -o "reading notes.png"`.\n\n'
                                           'Stdout: `saved PATH`, `e PATH`, or `p PATH`.\n'
                                           '`SHOT_EDITOR` and `SHOT_PINNER` select external commands.\n')
+        NOTES.write_text('''<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Reading Notes</title>
+<style>
+body { background:#f7f5f0; color:#272421; font:22px system-ui; margin:7vh auto; width: min(76%, 880px); }
+h1 { font-size:42px; margin:0 0 12px; } p { margin:0 0 24px; color:#59534d; }
+#note { min-height:420px; padding:24px 0; border-top:1px solid #c5bdb3; }
+img { display:block; max-width:100%; max-height:610px; object-fit:contain; object-position:left top; }
+</style>
+<h1>Reading Notes</h1><p>Python · Control Flow</p>
+<div id="note" contenteditable="true" aria-label="Notes"><br></div>
+''')
         zed = Path(self.env['XDG_CONFIG_HOME'], 'zed')
         zed.mkdir()
         (zed / 'settings.json').write_text(json.dumps({
@@ -57,12 +119,6 @@ class Walkthrough(Desktop):
         port = Path('/tmp/chromium/DevToolsActivePort')
         self.browser_port = wait_for(lambda: port.read_text().splitlines() if port.is_file() else [],
                                      'Chromium private inspector')[0]
-        config = Path('/tmp/btop.conf')
-        config.write_text('shown_boxes = "cpu mem proc"\nshow_disks = false\nupdate_ms = 1250\n'
-                          'proc_sorting = "cpu lazy"\nmem_graphs = true\n'
-                          'color_theme = "adwaita-dark"\ntheme_background = false\ncpu_single_graph = true\n')
-        self.terminal('demo-btop', 'btop · CPU & memory', 'btop', '-c', config, '-f', 'screenshot', font='9.0')
-        self.find_window('demo-btop', 'btop terminal')
         self.niri('action', 'focus-workspace', 'editing')
         self.spawn(['env', 'ZED_ALLOW_EMULATED_GPU=1', 'zeditor', '--foreground', project, project / 'workflow.sh'], 'zed')
         self.editor = self.find_window('zed', 'real Zed editor', timeout=35)['id']
@@ -75,11 +131,12 @@ class Walkthrough(Desktop):
         self.niri('action', 'focus-workspace', 'reading')
         self.focus(self.browser)
 
-    def terminal(self, app_id, title, *program, font='13'):
+    def terminal(self, app_id, title, *program):
         return self.spawn(['kitty', '--config', 'NONE', '--class', app_id, '--title', title,
+                           '--directory', self.env['HOME'],
                            '-o', 'linux_display_server=wayland', '-o', 'background=#1c2029',
                            '-o', 'foreground=#e2e7f0', '-o', 'font_family=JetBrainsMono Nerd Font',
-                           '-o', f'font_size={font}', '-o', 'enable_audio_bell=no',
+                           '-o', 'font_size=17', '-o', 'enable_audio_bell=no',
                            '-o', 'window_padding_width=10', *program], app_id)
 
     def find_window(self, prefix, label, timeout=20):
@@ -94,9 +151,54 @@ class Walkthrough(Desktop):
     def focus(self, window_id):
         self.niri('action', 'focus-window', '--id', str(window_id))
 
-    def caption(self, chapter, text, detail=''):
+    def chapter(self, title, *, hold=2.2):
         if self.filming:
-            self.timeline.append({'frame': self.recorded_frames, 'chapter': chapter, 'text': text, 'detail': detail})
+            self.chapters.append({'frame': self.recorded_frames, 'end': self.recorded_frames + round(hold * FPS),
+                                  'title': title})
+            self.beat(hold)
+
+    @contextmanager
+    def hint(self, label, icon, point):
+        start = self.recorded_frames if self.filming else 0
+        yield
+        if self.filming:
+            self.hints.append({'frame': start, 'end': self.recorded_frames,
+                               'label': label, 'icon': icon, 'point': point})
+
+    def frame_request(self, request, frames):
+        # A long hold repeats the real desktop but still samples the running process.
+        live = request.startswith('live ')
+        while frames:
+            count = min(frames, FPS // 2)
+            self.usage.sample(self.recorded_frames)
+            super().frame_request(f'live {count} {FPS}' if live else str(count), count)
+            frames -= count
+
+    def begin(self, name, point):
+        path = self.captures / (name + '.png')
+        trace = self.log_dir / (name + '.log')
+        status = Path('/tmp', name + '.status')
+        result = Path('/tmp', name + '.stdout')
+        command = shlex.join(['/test-bin/screenshot', '-o', str(path)])
+        HOTKEY.write_text(f'#!/bin/sh\nWAYLAND_DEBUG=client {command} >{result} 2>{trace}\n'
+                          f'printf "%s\\n" "$?" >{status}\n')
+        HOTKEY.chmod(0o700)
+        with self.hint('PrtSc', 'key', point):
+            self.beat(.18)
+            self.key('Print')
+            wait_for(lambda: trace.exists() and re.search(r'wl_keyboard@\d+\.enter,', trace.read_text()),
+                     name + ' keyboard focus')
+            self.live(.52)
+        return path, trace, status, result
+
+    def saved(self, shot):
+        path, _, status, result = shot
+        wait_for(lambda: status.exists() and status.read_bytes(), path.name + ' exit')
+        require(status.read_text().strip() == '0' and result.read_bytes() == f'saved {path}\n'.encode(),
+                f'{path.name}: screenshot did not report success')
+        clipboard = run('wl-paste', '--no-newline', '--type', 'image/png', env=self.env)
+        require(clipboard == path.read_bytes(), f'{path.name}: clipboard differs from saved PNG')
+        return path
 
     def live(self, seconds):
         """Sample niri's own animation, app redraws, or input feedback."""
@@ -110,17 +212,16 @@ class Walkthrough(Desktop):
         self.glide(self.pointer_position, point, seconds)
         self.pointer_position = point
 
+    def click(self):
+        super().click()
+        if self.filming:
+            self.clicks.append({'frame': self.recorded_frames, 'point': self.pointer_position})
+
     def key(self, keys):
         self.xdo('key', keys)
 
-    def type_text(self, text, *, visible=False):
-        if not visible or not self.filming:
-            self.xdo('type', '--clearmodifiers', '--', text)
-            return
-        # Keep the command readable as it is typed, without synthesizing screen content.
-        for part in re.findall(r'\S+\s*', text):
-            self.xdo('type', '--clearmodifiers', '--', part)
-            self.sample(3)
+    def type_text(self, text):
+        self.xdo('type', '--clearmodifiers', '--', text)
 
     def navigate(self, path, tab=False):
         self.focus(self.browser)
@@ -142,8 +243,12 @@ class Walkthrough(Desktop):
     def scroll_browser(self, pixels):
         self.pointer_command(f'wheel {pixels}')
 
+    def browser_state(self, url, field):
+        data = run('node', TEST_TOOLS / 'wayland-lab/browser-state.mjs', self.browser_port, url, field)
+        return json.loads(data)
+
     def browser_y(self):
-        return int(run('node', TEST_TOOLS / 'wayland-lab/browser-scroll.mjs', self.browser_port, 'file://' + DOC))
+        return self.browser_state('file://' + DOC, 'scroll')
 
     def scroll_long(self, trace, count, amount, frames=4):
         for _ in range(count):
@@ -151,6 +256,7 @@ class Walkthrough(Desktop):
             self.scroll_browser(amount)
             wait_for(lambda: 'ready' in capture_events(trace)[len(before):], 'browser scroll appeared in screencopy')
             if self.filming:
+                self.wheel_steps.append(self.recorded_frames)
                 self.sample(frames)
         wait_for(lambda: pending_damage_capture(trace), 'long capture processed the latest scroll frame')
 
@@ -159,66 +265,63 @@ class Walkthrough(Desktop):
 
 
 def opening(desk):
-    desk.caption('开场', 'screenshot', '给 Wayland 工作流的截图工具 · 为 niri 打磨')
-    desk.move_to(PARK)
-    desk.beat(1.3)
-    desk.niri('action', 'open-overview')
-    desk.live(.8)
-    desk.caption('01 / 桌面', '在真正的 niri 上', 'Chromium · Zed · btop')
-    desk.beat(1.2)
-    desk.niri('action', 'close-overview')
-    desk.live(.75)
     desk.move_to((710, 532))
-    for _ in range(8):
-        desk.scroll_browser(32)
-        desk.live(.10)
-    desk.beat(.6)
+    for _ in range(3):
+        desk.scroll_browser(8)
+        desk.live(.32)
+    desk.beat(.45)
+    desk.chapter('screenshot')
     desk.key('ctrl+Home')
-    desk.live(.55)
-
-
-def region(desk, browser):
-    x, y, w, _ = browser
-    desk.caption('02 / 快速截图', '冻结桌面，拖出你要的区域', 'H 切换是否保留光标 · C 微调边缘')
-    desk.move_to((x + w // 2, y + 300))
-    shot = desk.shot('reading-region')
-    desk.key('h')
-    desk.beat(.55)
-    desk.key('h')
-    left, top, right, bottom = x + 276, y + 180, x + w - 60, y + 558
-    desk.drag_box((left, top), (right, bottom), release=False)
-    desk.key('c')
-    desk.button(False)
-    desk.beat(.55)
-    desk.drag_box((right, (top + bottom) // 2), (right - 100, (top + bottom) // 2))
-    desk.caption('02 / 快速截图', 'E 保存并发出编辑请求', 'PNG 同时进入剪贴板 · 编辑器由你的脚本决定')
-    desk.beat(.9)
-    desk.key('e')
-    path = desk.finish(shot, 'e')
-    require(png_size(path) == (right - left - 100, bottom - top + 1), 'C did not change the exported region')
-    desk.live(.35)
-    desk.navigate(path, tab=True)
-    desk.beat(1.45)
-    desk.key('ctrl+w')
     desk.live(.45)
 
 
+def region(desk, browser):
+    x, y, _, _ = browser
+    start, end = (x + 374, y + 250), (x + 1202, y + 628)
+    desk.chapter('Area')
+    desk.move_to(start)
+    shot = desk.begin('reading-region', (start[0] + 35, start[1] - 33))
+    with desk.hint('Drag', 'drag', (start[0] + 35, start[1] + 50)):
+        desk.button(True)
+        desk.move_to(end, .88)
+        desk.beat(.28)
+    with desk.hint('Release', 'release', (end[0] + 37, end[1] + 30)):
+        desk.beat(.17)
+        desk.button(False)
+        path = desk.saved(shot)
+        desk.live(.6)
+    require(png_size(path) == (end[0] - start[0] + 1, end[1] - start[1] + 1), 'Wrong region size')
+    desk.navigate(path, tab=True)
+    with desk.hint('Saved', 'check', (1565, 335)):
+        desk.beat(.9)
+    with desk.hint('Copied', 'copy', (1565, 335)):
+        desk.beat(.95)
+    desk.key('ctrl+w')
+    desk.live(.28)
+
+
 def screens(desk):
-    desk.caption('03 / 选屏', '选一块屏，或用数字键直截', 'S 点选 · 1–9 单屏 · 0 全屏 · Esc 取消')
-    shot = desk.shot('display')
-    desk.key('s')
-    desk.beat(.6)
-    desk.move_to((SIZE[0] // 2, SIZE[1] // 2))
-    desk.click()
-    desk.beat(.8)
-    desk.key('Return')
-    require(png_size(desk.finish(shot)) == SIZE, 'Screen picker did not capture the native display')
-    desk.live(.4)
-    shot = desk.shot('cancel')
-    desk.key('Escape')
-    child, path, _ = shot
-    require(child.wait(timeout=15) == 1 and not child.stdout.read() and not path.exists(), 'Escape produced output')
-    desk.live(.35)
+    center = (SIZE[0] // 2, SIZE[1] // 2)
+    desk.chapter('Full Screen')
+    shot = desk.begin('display', (1012, 478))
+    with desk.hint('S', 'key', (1012, 478)):
+        desk.key('s')
+        desk.live(.8)
+    desk.move_to(center, .5)
+    with desk.hint('Click', 'click', (1010, 558)):
+        desk.beat(.18)
+        desk.click()
+        desk.live(.65)
+    with desk.hint('Enter', 'enter', (1010, 558)):
+        desk.beat(.2)
+        desk.key('Return')
+        path = desk.saved(shot)
+        desk.live(.48)
+    require(png_size(path) == SIZE, 'Screen picker did not capture the native display')
+    desk.navigate(path, tab=True)
+    desk.beat(1.2)
+    desk.key('ctrl+w')
+    desk.live(.3)
 
 
 def badge_point(window):
@@ -227,130 +330,203 @@ def badge_point(window):
 
 
 def window_collage(desk):
-    desk.caption('04 / 跨工作区选窗', 'W 从冻结画面切回实时桌面', '点击 Chromium 的圆圈，再用 ↓ 到 Zed 所在的工作区')
-    shot = desk.shot('browser-and-zed')
-    desk.key('w')
-    desk.live(.5)
-    desk.move_to(badge_point(desk.window_info(desk.browser)))
-    desk.click()
-    desk.beat(.8)
-    desk.key('Down')
-    desk.live(.85)
-    desk.move_to(badge_point(desk.window_info(desk.editor)))
-    desk.click()
-    desk.beat(.7)
-    desk.move_to(PARK)
-    desk.caption('04 / 跨工作区选窗', '勾选随窗口走', '↑ / ↓ 查看工作区 · Enter 合成 PNG · P 发出贴图请求')
-    desk.beat(.85)
-    desk.key('Return')
-    path = desk.finish(shot)
+    desk.chapter('Windows')
+    shot = desk.begin('browser-and-zed', (818, 128))
+    with desk.hint('W', 'key', (818, 128)):
+        desk.key('w')
+        desk.live(.78)
+    click_window(desk, desk.browser)
+    with desk.hint('Down', 'down', (1570, 526)):
+        desk.beat(.2)
+        desk.key('Down')
+        desk.live(1.05)
+    near_badge = click_window(desk, desk.editor)
+    with desk.hint('Enter', 'enter', near_badge):
+        desk.beat(.22)
+        desk.key('Return')
+        path = desk.saved(shot)
+        desk.live(.5)
     _, height = png_size(path)
     require(height > SIZE[1] * 1.6, f'Cross-workspace collage lacks one window: {png_size(path)}')
     desk.navigate(path, tab=True)
-    desk.beat(1.65)
+    with desk.hint('Two Windows', 'windows', (1565, 455)):
+        desk.beat(2.1)
     desk.key('ctrl+w')
-    desk.live(.55)
+    desk.live(.36)
+
+
+def click_window(desk, window):
+    point = badge_point(desk.window_info(window))
+    hint = (point[0] + 48, point[1] + 45)
+    desk.move_to(point, .55)
+    with desk.hint('Click', 'click', hint):
+        desk.beat(.2)
+        desk.click()
+        desk.live(.68)
+    return hint
 
 
 def long_take(desk):
-    x, y, w, _ = window_rect(desk.window_info(desk.browser))
+    x, y, _, _ = window_rect(desk.window_info(desk.browser))
     desk.key('ctrl+Home')
     desk.live(.55)
     first_y = desk.browser_y()
-    desk.caption('05 / 一镜到底', '从普通框选接着做长图', '拖出网页正文 · 按 L 进入滚动截图')
-    shot = desk.shot('python-long')
-    trace = shot[2]
-    start, end = (x + 286, y + 208), (x + w - 82, y + 798)
-    desk.drag_box(start, end, release=False)
-    desk.key('l')
-    desk.button(False)
-    wait_for(lambda: pending_damage_capture(trace), 'first accepted long capture')
+    desk.chapter('Long Screenshot')
+    shot = desk.begin('python-long', (x + 330, y + 166))
+    trace = shot[1]
+    start, end = (x + 363, y + 208), (x + 1080, y + 798)
+    wider_edge = x + 1222
+    with desk.hint('Drag', 'drag', (start[0] + 38, start[1] + 50)):
+        desk.drag_box(start, end, release=False)
+        desk.beat(.25)
+    with desk.hint('Hold', 'hold', (end[0] + 44, end[1] + 40)):
+        desk.live(.82)
+    with desk.hint('L', 'hold', (end[0] + 44, end[1] + 40)):
+        desk.beat(.22)
+        desk.key('l')
+        desk.live(.65)
+    with desk.hint('Release', 'release', (end[0] + 44, end[1] + 40)):
+        desk.button(False)
+        wait_for(lambda: pending_damage_capture(trace), 'first accepted long capture')
+        desk.live(.65)
     wheel = (start[0] + 160, start[1] + 215)
-    desk.move_to(wheel)
-    desk.key('Down')
-    desk.caption('05 / 一镜到底', '滚动时，画布持续拼接', '方向键提供方向提示 · btop 显示这次录制环境的 CPU 与内存')
+    desk.move_to(wheel, .56)
+    scroll_hint = (wheel[0] + 48, wheel[1] + 43)
     wheel_units = 12
-    desk.scroll_long(trace, 1, wheel_units)
-    step_pixels = desk.browser_y() - first_y
-    require(0 < step_pixels <= 300, f'Unexpected browser scroll step: {step_pixels}')
-    pace = max(3, min(8, round(step_pixels / 22)))
-    desk.scroll_long(trace, max(4, round(940 / step_pixels) - 1), wheel_units, frames=pace)
-    desk.beat(.6)
-    desk.key('c')
-    desk.caption('05 / 一镜到底', '按 C 暂停滚动，改框再继续', '拉宽右边缘，前面已经拍到的部分会保留')
-    desk.beat(.7)
+    with desk.hint('Scroll', 'scroll', scroll_hint):
+        desk.beat(.25)
+        desk.scroll_long(trace, 1, wheel_units, frames=8)
+        step_pixels = desk.browser_y() - first_y
+        require(0 < step_pixels <= 300, f'Unexpected browser scroll step: {step_pixels}')
+        desk.scroll_long(trace, 3, wheel_units, frames=8)
+    desk.scroll_long(trace, max(2, round(940 / step_pixels) - 4), wheel_units, frames=8)
+    desk.beat(.85)
     middle = (start[1] + end[1]) // 2
-    desk.drag_box((end[0], middle), (end[0] + 57, middle))
-    desk.beat(.65)
-    desk.key('c')
-    desk.move_to(wheel)
-    desk.caption('05 / 一镜到底', '再按 C，沿新边界接着滚', '同一次长截图 · 宽度可以随内容变化')
-    desk.scroll_long(trace, max(6, round(1320 / step_pixels)), wheel_units, frames=pace)
+    desk.move_to((end[0], middle), .6)
+    with desk.hint('C', 'key', (end[0] + 60, middle - 35)):
+        desk.beat(.18)
+        desk.key('c')
+        desk.live(.65)
+    with desk.hint('Resize', 'resize', (wider_edge + 42, middle + 46)):
+        desk.button(True)
+        desk.move_to((wider_edge, middle), .75)
+        desk.button(False)
+        desk.live(.52)
+    with desk.hint('C', 'key', (wider_edge + 43, middle - 35)):
+        desk.beat(.22)
+        desk.key('c')
+        desk.live(.61)
+    desk.move_to(wheel, .51)
+    with desk.hint('Scroll', 'scroll', scroll_hint):
+        desk.scroll_long(trace, 4, wheel_units, frames=8)
+    desk.scroll_long(trace, max(2, round(1320 / step_pixels) - 4), wheel_units, frames=8)
     displacement = desk.browser_y() - first_y
-    desk.beat(.7)
-    desk.key('r')
-    desk.caption('05 / 一镜到底', 'R 检查已经拼好的画布', '琥珀色边框表示正在查看画布 · Enter 完成')
-    desk.beat(1.05)
-    desk.key('r')
-    desk.beat(.4)
-    desk.key('Return')
-    path = desk.finish(shot)
+    desk.beat(.82)
+    with desk.hint('Enter', 'enter', scroll_hint):
+        desk.beat(.25)
+        desk.key('Return')
+        path = desk.saved(shot)
+        desk.live(.65)
     width, height = png_size(path)
-    expected = (end[0] - start[0] - 2 + 57, end[1] - start[1] - 1 + displacement)
+    expected = (wider_edge - start[0] - 2, end[1] - start[1] - 1 + displacement)
     require((width, height) == expected and displacement > 1200,
             f'Edited long capture geometry {(width, height)} differs from browser-derived {expected}')
     pixels = png_pixels(path)
     require(pixels[(width - 8) * 4 + 3] == 0 and pixels[(-8) * 4 + 3] == 255,
             'Long PNG does not retain the narrower transparent margin above the resized capture')
-    desk.long_geometry = {'initial_column_width': width - 56, 'final_width': width,
+    desk.long_geometry = {'initial_column_width': sum(alpha != 0 for alpha in pixels[3:width * 4:4]),
+                          'final_width': width,
                           'scroll_pixels': displacement, 'png_height': height}
     desk.navigate(path, tab=True)
-    desk.caption('05 / 成品', '一张 PNG，保留改框前后的画面', f'{width} × {height} 像素 · 未经过的区域保持透明')
-    desk.beat(2.4)
+    with desk.hint('One PNG', 'image', (1565, 455)):
+        desk.beat(2.95)
     desk.key('ctrl+w')
-    desk.live(.55)
+    desk.live(.35)
 
 
 def workflow(desk):
-    desk.caption('06 / 可组合', '截图只负责捕捉，下一步你决定', 'shell 获取动作和完整路径 · 支持路径中的空格')
-    desk.focus(desk.editor)
-    desk.live(.8)
-    desk.beat(1.45)
+    desk.chapter('Use a Script')
+    desk.niri('action', 'focus-workspace', 'shell')
     desk.terminal('demo-shell', 'Screenshot · shell', 'bash', '--noprofile', '--norc')
     shell = desk.find_window('demo-shell', 'workflow terminal')['id']
-    desk.live(.7)
-    pictures = Path(desk.env['HOME'], 'Pictures')
-    pictures.mkdir(exist_ok=True)
-    path = pictures / 'Zed capture.png'
-    result = Path(desk.env['HOME'], 'workflow-result.txt')
-    desk.type_text('sh ~/capture-workflow/workflow.sh --url -o "$HOME/Pictures/Zed capture.png" '
-                   '| tee ~/workflow-result.txt', visible=True)
-    desk.beat(.85)
-    desk.key('Return')
-    desk.live(1.05)
-    desk.key('w')
-    desk.live(.65)
-    desk.move_to(badge_point(desk.window_info(desk.editor)))
-    desk.click()
-    desk.beat(.75)
-    desk.key('p')
-    wait_for(lambda: result.exists() and result.read_text().endswith('\n'), 'shell action and PNG path')
-    require(result.read_text().strip() == f'p {path}' and path.is_file(), 'The wrapper did not preserve the P action and spaced path')
+    desk.focus(shell)
+    desk.live(.58)
+    home = Path(desk.env['HOME'])
+    path = home / 'Reading notes.png'
+    result = home / 'result.txt'
+    desk.type_text('sh ~/capture-workflow/workflow.sh --window --url -o "Reading notes.png" | tee result.txt')
+    with desk.hint('Run', 'enter', (1565, 245)):
+        desk.beat(2.85)
+        desk.key('Return')
+        desk.live(.7)
+    desk.move_to(PARK)
+    with desk.hint('P', 'pin', (1565, 245)):
+        desk.beat(.25)
+        desk.key('p')  # With nothing selected, the window picker captures the active terminal.
+        wait_for(lambda: result.exists() and result.read_text().endswith('\n'), 'shell action and PNG path')
+        desk.live(.68)
+    require(result.read_text() == 'p Reading notes.png\n' and path.is_file(),
+            'The wrapper did not preserve the P action and spaced path')
     uri = run('wl-paste', '--no-newline', '--type', 'text/uri-list', env=desk.env).decode().strip()
     require(uri == path.as_uri(), f'Unexpected clipboard file URI: {uri}')
     shutil.copyfile(path, desk.captures / path.name)
-    shutil.copyfile(result, Path.cwd() / result.name)
-    desk.caption('06 / 可组合', '脚本拿到 p PATH，剪贴板拿到文件 URI', '--window / --long 直接进入 · --fps 限帧 · --file / -o / --name 决定去向')
-    desk.focus(shell)
-    desk.live(.6)
-    desk.type_text('wl-paste --type text/uri-list', visible=True)
+    shutil.copyfile(result, Path.cwd() / 'workflow-result.txt')
+    with desk.hint('Pin Request', 'check', (1565, 245)):
+        desk.beat(1.45)
+    desk.type_text('wl-paste --type text/uri-list')
     desk.key('Return')
-    desk.live(.55)
-    desk.beat(2.15)
-    desk.caption('收尾', '截图，不打断思路', 'github.com/xander-lin/screenshot-niri')
-    desk.niri('action', 'open-overview')
-    desk.live(.8)
-    desk.beat(2.6)
+    with desk.hint('File Link', 'link', (1565, 245)):
+        desk.live(.6)
+        desk.beat(2.3)
+    return {'stdout': result.read_text().rstrip('\n'), 'clipboard_uri': uri}
+
+
+def paste(desk):
+    desk.chapter('Paste')
+    desk.navigate(NOTES, tab=True)
+    desk.move_to((442, 365), .6)
+    desk.click()
+    with desk.hint('Ctrl + V', 'clipboard', (474, 395)):
+        desk.beat(.24)
+        desk.key('ctrl+v')
+        expected = [list(SIZE)]
+        wait_for(lambda: desk.browser_state(NOTES.as_uri(), 'paste') == expected, 'real PNG in Chromium notes')
+        desk.live(.8)
+    desk.move_to(PARK, .55)
+    desk.beat(1.8)
+
+
+def verify_workflow_hooks(desk):
+    """Use a real capture and an external executable for each wrapper branch."""
+    hook = Path('/tmp/check-shot-hook')
+    hook.write_text('#!/bin/sh\n[ "$#" -eq 1 ] && [ -s "$1" ] || exit 1\n'
+                    '[ "$(magick identify -format %m "$1")" = PNG ] || exit 1\n'
+                    'printf "Hook opened a PNG\\n"\nprintf "%s\\n" "${0##*/}" "$1" > "$HOOK_RESULT"\n')
+    hook.chmod(0o700)
+    editor, pinner = Path('/tmp/editor'), Path('/tmp/pinner')
+    editor.symlink_to(hook)
+    pinner.symlink_to(hook)
+    verified = []
+    for action, key in [('e', 'e'), ('p', 'p'), ('cancel', 'Escape')]:
+        receiving = Path('/tmp', action + '-received')
+        path = Path('/tmp', f'{action} reading notes ü.png')
+        trace = desk.log_dir / f'hook-{action}.log'
+        child = desk.spawn(['env', f'SHOT_EDITOR={editor}', f'SHOT_PINNER={pinner}', f'HOOK_RESULT={receiving}',
+                            'sh', TEST_TOOLS / 'wayland-lab/workflow.sh', '--window', '-o', path],
+                           f'hook-{action}', trace=True, stdout=sp.PIPE)
+        wait_for(lambda: re.search(r'wl_keyboard@\d+\.enter,', trace.read_text()), action + ' keyboard focus')
+        desk.key(key)
+        stdout, _ = child.communicate(timeout=15)
+        if action == 'cancel':
+            require(child.returncode != 0 and not stdout and not receiving.exists() and not path.exists(),
+                    'Cancellation unexpectedly printed a result, saved a file, or ran a hook')
+        else:
+            called = editor if action == 'e' else pinner
+            require(child.returncode == 0 and stdout == f'{action} {path}\n'.encode() and
+                    receiving.read_text() == f'{called.name}\n{path}\n',
+                    f'The {action} hook did not receive exactly one PNG path')
+        verified.append(action)
+    return verified
 
 
 def main():
@@ -371,22 +547,30 @@ def main():
         with desk.record('continuous'):
             opening(desk)
             region(desk, browser)
-            print('PASS region C → E and PNG clipboard', flush=True)
-            screens(desk)
-            print('PASS screen picker and Escape', flush=True)
+            print('PASS region release and PNG clipboard', flush=True)
+            long_take(desk)
+            print('PASS browser long capture L → scroll → C → scroll → PNG', flush=True)
             window_collage(desk)
             print('PASS real Chromium + real Zed collage across workspaces', flush=True)
-            long_take(desk)
-            print('PASS browser long capture L → scroll → C → scroll → R → PNG', flush=True)
-            workflow(desk)
-            print('PASS shell P action and file URI', flush=True)
+            screens(desk)
+            print('PASS screen picker', flush=True)
+            paste(desk)
+            print('PASS pasting the real PNG into Chromium', flush=True)
+            workflow_result = workflow(desk)
+            print('PASS shell P action, tee and file URI', flush=True)
+            desk.chapter('screenshot', hold=3.4)
+        hooks = verify_workflow_hooks(desk)
+        print('PASS E and P external command arguments; Escape does not dispatch', flush=True)
         results = {'output': output, 'browser': 'https://docs.python.org/3.14/tutorial/controlflow.html',
-                   'long_capture': desk.long_geometry,
+                   'long_capture': desk.long_geometry, 'clipboard_paste': list(SIZE),
+                   'workflow': {**workflow_result, 'verified_hooks': hooks},
                    'files': {file.name: png_size(file) for file in desk.captures.glob('*.png')}}
         Path('verification.json').write_text(json.dumps(results, indent=2) + '\n')
         if desk.filming:
-            Path('timeline.json').write_text(json.dumps({'frames': desk.recorded_frames, 'cues': desk.timeline},
-                                                        ensure_ascii=False, indent=2) + '\n')
+            timeline = {'frames': desk.recorded_frames, 'chapters': desk.chapters,
+                        'hints': desk.hints, 'clicks': desk.clicks, 'wheel_steps': desk.wheel_steps,
+                        'usage': desk.usage.samples}
+            Path('timeline.json').write_text(json.dumps(timeline, ensure_ascii=False, indent=2) + '\n')
     finally:
         desk.close()
     if desk.filming:

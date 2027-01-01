@@ -6,6 +6,6 @@ image=${result#* }
 printf '%s\n' "$result"
 
 case "$action" in
-    e) [ -z "${SHOT_EDITOR:-}" ] || exec "$SHOT_EDITOR" "$image" ;;
-    p) [ -z "${SHOT_PINNER:-}" ] || exec "$SHOT_PINNER" "$image" ;;
+    e) [ -z "${SHOT_EDITOR:-}" ] || exec "$SHOT_EDITOR" "$image" >&2 ;;
+    p) [ -z "${SHOT_PINNER:-}" ] || exec "$SHOT_PINNER" "$image" >&2 ;;
 esac

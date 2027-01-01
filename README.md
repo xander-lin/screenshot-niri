@@ -145,18 +145,52 @@ one result: `saved PATH` for ordinary capture, `e PATH` for editing or `p PATH`
 for pinning, followed by a newline. Split only at the first space. Cancellation
 and capture errors exit with a nonzero status and no result on stdout.
 
-Example shell wrapper using [Satty](https://github.com/Satty-org/Satty) for
-editing. Replace `my-pin` with your own pin command:
+#### Combine capture, file-URI clipboard and a shell command
+
+The English walkthrough uses this combination. Run it from the checkout with
+`screenshot` on `PATH`:
+
+```sh
+sh tools/wayland-lab/workflow.sh --window --url -o "Reading notes.png" | tee result.txt
+```
+
+On niri, pick windows (or leave the active window as the default) and press **P**.
+`Reading notes.png` is saved in the current directory and `tee` records
+`p Reading notes.png`. `--url` puts an absolute `file://` URI on the clipboard
+for apps that accept `text/uri-list`. Omit `--url` to paste the PNG itself into
+an image editor, note or chat. `wl-paste --type text/uri-list` can inspect the URI;
+it is only needed for inspection. Use `--long` in place of `--window` to do the
+same with a scrolling capture. If you need the pipeline to report capture
+failure or cancellation, use `set -o pipefail` in Bash, or check the capture's
+exit status before piping its result to another command.
+
+#### Open the result in another app
+
+Set `SHOT_EDITOR` and/or `SHOT_PINNER` for the supplied wrapper. Each must name
+one executable or launcher script. The wrapper passes the saved PNG path as
+one quoted argument, then keeps the external command's output off stdout. For
+example, `SHOT_EDITOR=xdg-open sh tools/wayland-lab/workflow.sh` opens the PNG in
+your default image app when you press **E**. With no handler configured, the
+wrapper still saves, copies and reports the result.
+
+For a program that needs options, use a small launcher or dispatch directly:
 
 ```sh
 #!/bin/sh
 result=$(screenshot "$@") || exit $?
 image=${result#* }
 case "${result%% *}" in
-    e) exec satty -f "$image" ;;
-    p) exec my-pin "$image" ;;
+    e) exec satty --filename "$image" ;;
+    p) exec xdg-open "$image" ;;
 esac
 ```
+
+The **E** example needs [Satty](https://satty-org.github.io/Satty/usage/cli).
+The **P** example opens a preview using the desktop's default PNG handler.
+For an actual pin, replace that branch with a pinner that accepts a local file,
+or launch a dedicated image viewer with a niri rule that opens its window
+floating above tiled windows on the current workspace. The viewer or window
+rule determines whether the preview stays above other windows.
 
 ### Configuration File
 
@@ -310,9 +344,10 @@ Requires Rust 1.88+ (declared as `rust-version` in `Cargo.toml`).
 ### Live testing and demo recording
 
 The [Wayland lab](tools/wayland-lab/README.md) checks the real UI in an isolated
-niri session. It has a 4K pixel regression fixture and a separate uninterrupted
-1080p walkthrough with Chromium, Zed and btop. The walkthrough keeps an RGB
-FFV1 master and encodes a separate H.265 Main 10 MP4 with libx265.
+niri session. It has a 4K pixel regression fixture and an English 1080p
+walkthrough recorded on Chromium, Zed and Kitty. The walkthrough uses orange
+input cues and shows the capture process's measured CPU and RAM. It keeps an
+RGB FFV1 master and encodes an H.265 Main 10 MP4 with libx265.
 
 ### Measuring long capture
 

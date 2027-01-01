@@ -20,7 +20,7 @@ done
 [ -x "$1" ] || die "Not an executable: $1"
 if [ -z "$xvfb" ]; then xvfb=$(command -v Xvfb) || die 'Xvfb missing; pass --xvfb PATH.'; fi
 [ -x "$xvfb" ] || die "Not an executable: $xvfb"
-for tool in bwrap niri xdotool python3 node cc pkg-config wayland-scanner chromium zeditor kitty btop magick import wl-paste; do
+for tool in bwrap niri xdotool python3 node cc pkg-config wayland-scanner chromium zeditor kitty magick wl-paste; do
     command -v "$tool" >/dev/null || die "Missing dependency: $tool"
 done
 if [ -z "$test_only" ]; then

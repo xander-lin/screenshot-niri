@@ -1,10 +1,12 @@
 # Wayland 测试与录制台
 
-## 1080p 产品演示：真实桌面，一条连续原片
+## 1080p 英文宣传片：真实桌面，一条连续原片
 
-`promo.sh` 在 1920×1080 的独立 niri 上打开真实 Chromium、Zed 和 Kitty/btop。
+`promo.sh` 在 1920×1080 的独立 niri 上打开真实 Chromium、Zed 和 Kitty。
 网页是 Python 官方教程的离线原版，Zed 打开的文件是实际运行的 [shell 适配器](workflow.sh)。
-btop 显示这次录制环境的 CPU、内存与进程，包含录制开销，不能拿来当截图工具的性能基准。
+右上角橙色读数来自前台 `screenshot` 进程的 `/proc` 采样：CPU 的 100% 相当于占满一个逻辑核，
+RAM 是常驻内存（RSS，含进程的共享常驻页）。每 0.5 秒按录制现场的时间采样一次，未运行时显示 `—`。
+它反映这次录制中的实际占用；录像的播放节奏与采样时的现场时间不同。
 
 ```sh
 mkdir -p target/promo-input
@@ -12,24 +14,25 @@ curl -fL https://docs.python.org/3.14/archives/python-3.14-docs-html.zip \
     -o target/promo-input/python-docs.zip
 unzip -q target/promo-input/python-docs.zip -d target/promo-input
 sh tools/wayland-lab/promo.sh --docs target/promo-input/python-3.14-docs-html \
-    target/release/screenshot dist/demo-1080p
+    target/release/screenshot dist/demo-english
 ```
 
-依赖见下方测试台，此外需要 Chromium、Zed (`zeditor`)、Kitty、btop、带 WebSocket 的 Node.js
-和支持 `ass` 滤镜的 FFmpeg。`--test-only` 跳过录制和剪辑；`--xvfb PATH` 可指定 Xvfb。
-Chromium 只读挂载官方离线文档，在隔离会话中运行；本地调试接口只读取该页的 `window.scrollY`，用于独立核对长图。
+依赖见下方测试台，此外需要 Chromium、Zed (`zeditor`)、Kitty、带 WebSocket 的 Node.js、
+Adwaita Sans，以及支持 `ass` 滤镜的 FFmpeg。`--test-only` 跳过录制和剪辑；`--xvfb PATH` 可指定 Xvfb。
+Chromium 加载只读挂载的官方离线文档；本地调试接口只读取滚动位置和粘贴进笔记的图片尺寸。
+录制用的 niri 配置绑定了 `PrtSc`，按的是真实启动键。
 
 | 章节 | 实录 |
 |---|---|
-| 桌面 | niri 原生 Overview、切回 Chromium、滚动 Python 教程；右侧 btop。 |
-| 框选和选屏 | H 切换光标，拖选、C 缩边、E 保存与剪贴板；S 点选全屏，Esc 取消；字幕注明数字键。 |
-| 跨工作区选窗 | 从普通模式按 W，分别勾选 Chromium 和另一工作区的 Zed，Enter 导出拼图，在浏览器打开。 |
-| 长截图 | 框选 → L → 滚动 → C → 拉宽边界 → C → 继续滚动 → R 对照画布 → Enter → 浏览器打开 PNG。 |
-| 可组合命令 | 在 Zed 查看适配器，通过 Kitty 执行 `screenshot --url -o …` 的封装和 `tee`；按 P，核对含空格的路径和 `wl-paste` 文件 URI。 |
+| Area | `PrtSc` 启动，拖选松开，检查 PNG 与剪贴板一致。 |
+| Long Screenshot | 拖选后按住鼠标 → 按 `L` → 松开 → 滚动 → `C` → 拉宽 → `C` → 接着滚 → `Enter`。核对浏览器实际位移、PNG 尺寸与透明边缘。 |
+| Windows | 按 `W`，先选 Chromium，再按 `↓` 切到另一工作区选 Zed，`Enter` 导出拼图。 |
+| Full Screen / Paste | `S` 打开选屏，点选后 `Enter`；在 Chromium 的笔记页里按 `Ctrl+V` 粘贴实际 PNG。 |
+| Use a Script | Kitty 运行 [README 中的组合命令](../../README.md#combine-capture-file-uri-clipboard-and-a-shell-command)，按 `P` 后核对 `tee` 记录的路径和 `wl-paste` 返回的 URI。录制以外还测试 `E/P` 会各向外部命令传一个完整的路径，`Esc` 不会运行它。 |
 
-`clips/continuous.mkv` 是一路实录，`timeline.json` 以帧标记字幕，`verification.json` 保存真实输出。
-剪辑只给原片叠说明、开场/收尾和章节，不删减任何关键操作。需要重剪时，从原片和时间线运行
-`python3 -B tools/wayland-lab/promo_edit.py dist/demo-1080p`，已有母版须先移开。
+`clips/continuous.mkv` 是一路实录，`timeline.json` 记录章节、就地动作提示、输入反馈和资源读数的帧位置，
+`verification.json` 保存实际输出。剪辑用整屏灰幕与短英文标题做章节，用橙色线条图标指示真实输入。
+需要重剪时，从原片和时间线运行 `python3 -B tools/wayland-lab/promo_edit.py dist/demo-english`，已有母版须先移开。
 发布版仍以 RGB FFV1 母版为输入，用 CPU libx265 编码为 H.265 Main 10、BT.709；整片 30 fps，不放大分辨率。
 
 ## 4K 像素回归台
