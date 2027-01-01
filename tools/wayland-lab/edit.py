@@ -11,6 +11,7 @@ from demo import FFV1, FPS, png_size, require, run
 
 MASTER = Path('screenshot-4k-ffv1.mkv')
 VIDEO = Path('screenshot-4k-h265.mp4')
+BT709_HEVC = 'hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0'
 SCENES = (
     ('region', '框选截图', '按住拖动 · 松开即保存', '所选区域'),
     ('windows', '多窗截图', 'W 进入 · 点击选窗 · P 保存并请求贴图', '窗口拼图'),
@@ -82,10 +83,12 @@ def encode(crf=15, preset='slow'):
            '-c:v', 'libx265', '-preset', preset, '-crf', str(crf),
            '-x265-params', 'pools=6:frame-threads=3:aq-mode=3:keyint=60',
            '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
-           '-tag:v', 'hvc1', '-movflags', '+faststart', candidate)
+           '-bsf:v', BT709_HEVC, '-tag:v', 'hvc1', '-movflags', '+faststart', candidate)
     result, result_duration = video_info(candidate)
     require(result['codec_name'] == 'hevc' and result['pix_fmt'] == 'yuv420p10le'
             and abs(duration - result_duration) < .06, 'H.265 deliverable does not match the master')
+    require(all(result.get(field) == 'bt709' for field in ('color_space', 'color_primaries', 'color_transfer'))
+            and result.get('color_range') == 'tv', 'H.265 deliverable is missing its BT.709 color metadata')
     candidate.rename(VIDEO)
     print(f'{VIDEO}: {WIDTH}×{HEIGHT} / {FPS} fps / {result_duration:.2f} s / H.265 Main 10')
 
