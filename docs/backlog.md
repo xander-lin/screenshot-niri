@@ -20,9 +20,11 @@ measurement that closed them.
   one-period tone swap; `boundary_directions_agree` on thin evidence fixes it.
   Tests: `a_continuous_low_contrast_band_pattern_stitches`,
   `a_band_page_with_one_readable_edge_still_stitches`.
-- **Parallel passes** — fused conversion+descriptor, scoring windows, and the
-  overlay preview draw (`draw_preview_on_overlay_with_threads`: 4K 6.29 → 2.40 ms
-  1:1, 4.27 → 1.90 ms scaled), all with pixel-identity tests.
+- **Parallel passes** — fused conversion and descriptor creation, scoring,
+  preview conversion, and preview draw share a cap of four threads per stage,
+  including the caller. The draw partitions visible pixels outside the hole and
+  stays serial on small redraws. Pixel and score equivalence tests cover the
+  parallel paths; the [historical timings](performance.md) used earlier probes.
 - **4K-wide tile thrash** — budget 4× → 8× a frame (8 MB floor), then raised on a
   width change (`raise_budget_for`). `real-5-4k` push mean 181 → 2.50 ms, replay
   180 → 30 s, canvas byte-identical. `stitch-bench` prints `memory_report`.
@@ -45,12 +47,12 @@ measurement that closed them.
   impulse. Clearing the direction memory on a zero-delta step (lesson 39) took
   push mean 2.50 → 0.83 ms, p95 12.14 → 1.54 ms, UI thread 2.86 → 1.17 ms, with
   every corpus baseline unchanged.
-- **Tail attribution** — `stitch-bench` prints the slowest frames with their
-  outcome and canvas footprint; with `--features trace-logs` +
-  `SCREENSHOT_TRACE_PROFILE=1` it prints the per-stage breakdown, and the
-  shipped path now fills `frame_prepare` / `canvas_match` (they were legacy-only,
-  which is why the tail could not be attributed before).
-- **Preview window conversion** — split across four helpers through a new
+- **Tail attribution** — `stitch-bench` prints the slowest pushes with their
+  frame index and outcome, plus a separate final canvas footprint. With
+  `--features trace-logs` and `SCREENSHOT_TRACE_PROFILE=1` it prints the
+  per-stage breakdown, including `frame_prepare` and `canvas_match` on the
+  shipped path.
+- **Preview window conversion** — split across up to four threads through
   `CanvasStore::with_resident_rows` (unpack once, hand out `Sync` row slices):
   3840x2160 2.9 → 1.9-2.1 ms, `real-5-4k` 0.36 → 0.24 ms. Memory-bound now; a
   further gain would need to move fewer bytes, not more threads. The full-canvas
@@ -84,10 +86,11 @@ measurement that closed them.
    heights around the recorded row, full scan as fallback) documented as a
    different verdict; or run corpora concurrently.
 
-6. **Overlay commit/damage cost** — the preview *draw* is now measured and
-   parallel; the commit and damage path at 4K is not in any benchmark. Measure in
-   a live session (or a probe that exercises `render_live_overlays` on a 4K
-   buffer). If material, damage only the changed rows/border.
+6. **Overlay commit/damage cost** — `stitch-bench --overlay` measures the
+   1:1 CPU renderer into alternating buffers. Measure Wayland commit, damage,
+   buffer release and compositor work in a live 4K session, including fractional
+   scaling where relevant. If damage is material, measure the effect of limiting
+   it to changed rows and borders.
 
 7. **`truth-frames` consensus** — `Mosaic::loo_cost` walks each frame twice (fit
    gain/offset, then median). Fusing needs an approximate gain first. Verdicts
@@ -96,11 +99,12 @@ measurement that closed them.
 8. **`capture-frames` writes `session.json` every frame** — O(n²) bytes (813
    frames ≈ 10 MB). Flush every N frames + on exit if corpora get much longer.
 
-9. **Preview draw thread spawn per redraw** — four scoped spawns per accepted
-   frame (~0.1 ms). A persistent pool would remove it; not worth the lifecycle
-   until something else needs a pool.
+9. **Preview draw scheduling overhead** — a persistent three-worker pool gave
+   mixed results on the i5-1135G7. See the [pool experiment](performance.md#persistent-pool-experiment).
+   Revisit with live, sustained scrolling on a second CPU if scheduling is a
+   measured bottleneck.
 
-10. **Code hygiene** — `draw_preview_rows` takes 16 arguments; a small context
+10. **Code hygiene** — `draw_preview_rows` takes 10 arguments; a small context
    struct would read better. No behaviour change, low priority.
 
 ## P2 — known limitations, documented, not scheduled
@@ -109,7 +113,7 @@ measurement that closed them.
 - **A capture that starts on a featureless screen** cannot know how far it
   scrolled; refused rather than guessed
   (`a_capture_that_starts_on_a_featureless_screen_is_not_guessed`).
-- **Sticky headers/footers** are out of scope (product decision; use `E`).
+- **Sticky headers/footers** are out of scope (product decision; use `C`).
 - **1.2× fractional scale** — a 1-logical-px scroll is 1.2 physical px, so
   integer-row matching cannot align every step; `real-4-4k` records 45 displaced
   band flags with 0 far placements. Sub-pixel/phase matching would invalidate
@@ -135,21 +139,21 @@ measurement that closed them.
 
 ## Measurement debt
 
-- The overlay draw was measured with an in-module probe (removed); re-measuring
-  means re-adding a timing test temporarily or tracing a live session. The
-  remaining timing test compares pixels only.
-- `stitch-bench` reports push, canvas→window conversion and the final canvas
-  footprint; it does **not** include the overlay draw, commit or Wayland
-  round-trips. Say which one a number covers when quoting it (some older numbers
-  in `docs/performance.md` predate the manifest-offset fix and are labelled).
+- Repeat the [package energy comparison](performance.md#package-energy) on a
+  second CPU. Use longer paced workloads to reduce variability, and record
+  the frequency policy and affinity.
+- Live measurements still need to account for capture, Wayland round-trips and
+  presentation, and compositor load. Offline paced deadline misses describe the
+  replay schedule, and RAPL describes CPU packages. Neither measures live
+  presentation or per-process energy.
 
 ## Reproduce the baselines
 
 ```
-cargo test                                   # 262 tests, ~1.3 s warm
+cargo test --locked
 cargo build --release --bins
-./target/release/verify-corpora --jobs 2     # 11 corpora, ~46 s, non-zero on drift
-./target/release/stitch-bench --dir testdata/frames/real-5-4k   # push p50 0.86 ms
+./target/release/verify-corpora --jobs 2     # 11 corpora, non-zero on drift
+./target/release/stitch-bench --dir testdata/frames/real-5-4k --raw-dedup --overlay 3840x2160
 ```
 
 Expected acceptance counts are in `AGENTS.md` and

@@ -6,9 +6,9 @@
 //! rendered clean for the capture). It performs no stitching and never shows
 //! the stitched preview — but everything else is the production flow:
 //!
-//! * the same selection overlay, `L`/`E`/arrow keys/`Enter`/`Space`/`Esc`,
-//! * edit mode (`E`) with edge resize and box move, including the pause while a
-//!   drag is in progress and the geometry handshake on release,
+//! * the same selection overlay, `L`/`C`/arrow keys/`Enter`/`Space`/`Esc`,
+//! * selection adjustment (`C`) with edge resize and box move, including the
+//!   pause while a drag is in progress and the geometry handshake on release,
 //! * the same `prepare_capture_clean` → capture → `complete_capture` handshake,
 //!   so a frame is never captured against stale geometry and the border is
 //!   never part of it,
@@ -23,11 +23,12 @@
 //!
 //!     capture-frames --out DIR [--fps N] [--max-frames N] [--timeout SECS]
 //!
-//! Drag a region (or press `L`), then scroll however you normally would. `E`
+//! Drag a region (or press `L`), then scroll however you normally would. `C`
 //! edits the box, the arrow keys hint the scroll direction, `Enter`/`Space`
 //! finishes, `Esc` cancels. Each frame lands in `DIR` as `frame-NNNN.png` next
 //! to a `session.json` describing the selection, the output geometry, and the
-//! per-frame timing, direction and screen offset.
+//! per-frame timing, direction and screen offset. It emits no edit or pin
+//! notifications.
 
 use std::error::Error;
 use std::io::Write;
@@ -100,7 +101,9 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
                 println!(
                     "capture-frames --out DIR [--fps N] [--max-frames N] [--timeout SECS]\n\n\
                      Drag a region (or press L), scroll, then press Enter/Space to finish.\n\
-                     E edits the box, arrows hint the direction, Esc cancels.\n\
+                     C adjusts the box, arrows hint the direction, Esc cancels.\n\
+                     These defaults can be remapped in $XDG_CONFIG_HOME/screenshot/config\n\
+                     (default: ~/.config/screenshot/config).\n\
                      Writes frame-NNNN.png plus session.json into DIR."
                 );
                 std::process::exit(0);
@@ -159,7 +162,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(&opts.out)?;
     ensure_fresh_output(&opts.out)?;
 
-    let mut session = SelectionSession::new_long(config.border_width)?;
+    let mut session = SelectionSession::new_long_with_config(&config)?;
     let viewport = match session.run_selection()? {
         SelectionOutcome::Selected(viewport) | SelectionOutcome::LongModeRequested(viewport) => {
             viewport
@@ -168,6 +171,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             session.close()?;
             return Err("selection cancelled".into());
         }
+        SelectionOutcome::WindowModeRequested => unreachable!("window mode is disabled in long capture"),
     };
 
     // Long capture is single-screen. Clamp exactly the way production does so
@@ -199,7 +203,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         fps,
         opts.out.display()
     );
-    eprintln!("scroll now; E edits the box, Enter or Space finishes, Esc cancels");
+    eprintln!("scroll now; C adjusts the box, Enter or Space finishes, Esc cancels");
 
     let started = Instant::now();
     let mut index = 0u32;
@@ -208,7 +212,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let interval = frame_interval(fps);
     loop {
         // Input first, every iteration: during the pace wait this is what keeps
-        // `E`, the arrow hints and `Enter` responsive at the capture cadence.
+        // `C`, the arrow hints and `Enter` responsive at the capture cadence.
         session.dispatch_poll(0)?;
         match session.long_status() {
             LongSessionStatus::Running => {}

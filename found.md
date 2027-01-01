@@ -8,18 +8,87 @@ Lesson entry format: **Context**, **Root cause**, **Correction**, **Prevention**
 
 ## Project Context
 
-`screenshot-rs-rebuild` is a Wayland screenshot tool (binary `screenshot`), originally developed against niri's wlroots protocols. Normal region capture and long/scroll capture are implemented end-to-end.
+`screenshot-rs-rebuild` is a Wayland screenshot tool (binary `screenshot`), originally developed against niri's wlroots protocols. It supports region and screen capture, long/scroll capture, and window capture on niri 26.12+ (`W` or `--window`, IPC layout, Wayland toplevel images).
 
-- **No compositor gate**: the launcher no longer checks `NIRI_SOCKET` or `XDG_CURRENT_DESKTOP`. It attempts the Wayland protocols and leaves compositor compatibility to user testing. Out of scope: X11, focus-grab extensions, diagnostics bins, sticky-header/footer compensation (a selection containing them is a user error; `E` mode is the sanctioned way to exclude them).
-- **Modules**: `cli` parses args and resolves output paths. `app` orchestrates capture → selection → composite → write → clipboard (no preflight; the overlays close at confirmation, before any save work — the PNG encode runs on a joined background thread while the clipboard is armed in parallel, `Compression::Fast` + `Filter::Sub`). `wayland::screencopy` freezes outputs and drives the persistent long-capture session. `wayland::selection` renders the layer-shell overlay and collects geometry. `geometry` maps logical selections to per-output regions. `image` composites and writes PNG. `stitch` is the multi-stage matcher (canvas placement, perceptual bands, fuzzy hash, fast-motion scan, fixed bands diagnostics, previous-frame fallback), driven by `app` from the long-capture worker. `clipboard` serves `image/png` or file URI via `wlr-data-control`.
-- **Config** (`~/.config/screenshot/config`): `max_fps` (long-capture cap, default 30, range 1–240) and `border_width` (1–16). The cap is a ceiling over damage-driven pull capture.
-- **Long capture**: `--long` selects one output, captures continuously, and stitches on Enter/Space. `E` toggles edit mode (per-edge resize, interior move) which blocks wheel scroll; region-changed frames are placed at the deterministic offset-implied position, growing ragged T/L/arch canvases whose uncovered extents stay transparent. Capture pauses during edge drags.
-- **Memory model**: per output, 2 full-resolution RGBA overlay buffers plus a base/dim cache; footprint is resolution-driven, not fps-driven. Per-frame capture SHM is munmapped on drop.
+- **No compositor gate**: the launcher no longer checks `NIRI_SOCKET` or `XDG_CURRENT_DESKTOP`. It attempts the Wayland protocols and leaves compositor compatibility to user testing. Out of scope: X11, focus-grab extensions, diagnostics bins, sticky-header/footer compensation (a selection containing them is a user error; `C` mode is the sanctioned way to exclude them).
+- **Modules**: `cli` parses args and resolves output paths. `app` orchestrates capture → selection → composite → write → clipboard (no preflight; the overlays close at confirmation, before any save work — the PNG encode runs on a joined background thread while the clipboard is armed in parallel, `Compression::Fast` + `Filter::Sub`). `wayland::screencopy` freezes outputs and drives the persistent long-capture session. `wayland::selection` renders the layer-shell overlay and collects geometry. `geometry` maps logical selections to per-output regions. `image` composites and writes PNG. `stitch` places frames with the edge matcher and exact translation checks; the UI thread runs it in order after receiving frames from the capture worker. `clipboard` serves `image/png` or file URI via `wlr-data-control`.
+- **Config** (`$XDG_CONFIG_HOME/screenshot/config`, default `~/.config/screenshot/config`): `max_fps` (long-capture cap, default 30, range 1–240), `max_threads` (per image pass, 1–4 including the caller), `border_width` (1–16), physical `shortcut.ACTION` bindings and `niri_config`. CLI overrides apply first. The frame-rate cap is a ceiling over damage-driven pull capture.
+- **Long capture**: `--long` selects one output, captures continuously, and stitches on Enter/Space. `C` toggles edit mode (per-edge resize, interior move) which blocks wheel scroll; region-changed frames are placed at the deterministic offset-implied position, growing ragged T/L/arch canvases whose uncovered extents stay transparent. Capture pauses during edge drags. In all modes `E` and `P` confirm with an edit or pin request. The caller receives one stdout result after success: `saved PATH`, `e PATH` or `p PATH`.
+- **Memory model**: per output, two full-resolution overlay buffers. One-shot capture reads the shared file directly; the long capture session reuses a mapped buffer. A sparse cursor patch is capped at half a frame or 1 MiB; larger changes retain the original cursor frame. Confirmation transfers only selected outputs and the PNG writer converts their final pixels in place.
 - **Clipboard provider**: the lingering post-screenshot `screenshot` process is the detached `--clipboard-provider`; Wayland requires the data source to stay alive to serve pastes. Expected, not a leak.
 
 ---
 
 ## Lessons Learned
+
+### 2027-01-01：忽略 `wl_output.transform` 导致全屏和长图倒置、普通框选截错位置
+
+- **复现**：隔离的 Xvfb + niri 26.12 嵌套输出报告 `Flipped180`，所有 screencopy 帧的 `flags=0`。旧版全屏和长图上下翻转；在高 800 的屏幕上，从 y=93 开始框选 261 像素，截到的却是从 y=446 开始的内容，且倒置。niri 的 winit 后端强制使用此变换，不能靠用户配置推测实际方向。
+- **原因与修正**：原来只处理 `YInvert`，丢弃了 `wl_output.geometry`。原生缓冲行序和输出方向是两个独立变换。按输出 ID 在冻结和持续读取时统一纠正，先处理原始行序，再映射到桌面像素。请求区域仍是输出局部逻辑坐标，SHM 缓冲复用仍看原生尺寸。会话中方向改变时停止采集，避免把两套坐标拼在一起。
+- **回归要求**：`tools/test-output-transform/verify.sh` 用非对称已知图案、宿主实际画面和独立截图交叉验证。旧版三项都失败；修复后全屏 1280×800、选区 339×261、滚动 188 px 后的 337×447 长图逐像素相同。单测覆盖八种方向、正反行序、带填充的两种格式以及输出隔离。实体旋转输出仍需单独确认。
+
+### 2027-01-01：离线基准漏算预览工作，也会统计自己的分配
+
+- **核对**：`stitch-bench` 用 `x=0` 和帧尺寸裁预览，随即拿回这张图；程序则从两个轴的当前位置按输出边距裁剪，显示一张时只能复用上一张。横向滚动和有大块屏外延伸的选区测的是不同的像素范围。基准还在读取分配计数前向报告向量追加数据，并在预览前清零，所以报告的单帧峰值可能包含报告扩容，也可能只取两个阶段中较大者。
+- **回归要求**：共用程序的快照构造，模拟显示中的快照和可复用的缓冲；分配计数覆盖一整帧，汇总和报告都在计数区间外。注明输出几何和计时边界。
+
+### 2027-01-01：选窗时配置热重载使预览和导出采用两份外观
+
+- **复现**：在 niri 26.12 嵌套会话里，原配置红框直角，选窗时成功重载为青框、22 px 圆角。旧版仍显示红框，导出的左上角却已透明。另一次让 niri 拒绝一份语法可解析、选项无效的配置，新开选窗时截图工具画出了默认浅蓝框。
+- **原因**：进入 `W` 时读取一次，保存时又读取磁盘；中间忽略了 `ConfigLoaded`。仅能解析 KDL 语法无法证明 niri 接受了配置。
+- **修正与回归**：显示和导出共享会话内最后一次成功载入的外观。嵌套 niri 实测成功后变青，失败后仍为青色且 PNG 角落透明。初始失败时保留圆圈，禁用代画和额外裁角。覆盖符号链接原子替换、缺失 include、`--niri-config` 指定路径。IPC 不报告动态切换后的路径，需要调用脚本传入。
+
+### 2027-01-01：运行中从缩放输出切回 1× 触发协议错误
+
+- **复现与原因**：在嵌套 niri 上依次切换 1.5×、2×、1×，原有全屏选窗路径最后报 `wp_viewport` 的 `bad_value`。`set_destination(0, 0)` 不能撤销缩放。按 viewporter 协议，清除目标尺寸必须使用 `(-1, -1)`。
+- **修正与回归**：全屏后端使用 `(-1, -1)`，小型子表面的父面始终设置实际逻辑尺寸。两种后端都在运行中切换 1.5× → 2× → 1× → 1.25× → 1×，逐次核对背景、圆圈和点击/取消结果。
+
+### 2027-01-01：子表面换帧后把 Wayland 的临时无事件误判成断连
+
+- **复现**：紧凑绘制初版的单测通过，但在官方 niri 26.12 中，点选后经常以 `Resource temporarily unavailable` 退出。协议日志中最后只有 `wl_buffer.release` 和 `wl_display.delete_id`。
+- **原因**：`poll` 可读表示有协议消息，后端可能在内部消耗全部消息，未派发到 UI 时 `read()` 仍可能返回 `WouldBlock`。
+- **修正与预防**：`dispatch_poll` 对该临时状态继续处理事件，写端拥塞时监听可写；真正的断连仍要返回错误。用仅发送 `delete_id` 再关闭的测试连接及嵌套 niri 连续点选验证。
+
+### 2027-01-01：分数缩放时独立圆圈与全屏绘制差一个像素
+
+- **复现与原因**：嵌套 niri 26.12 的 1.25× 测试中，独立圆圈的边缘和字形与原图有差异。原绘制器向下取整逻辑边，子表面位置在合成时四舍五入。
+- **修正与预防**：保持鼠标区域，必要时给小缓冲的起点补透明边，将圆圈画在原先的像素位置。1×、1.25×、1.5×、2× 的未选和选中图像均与全屏对照逐像素一致。
+
+### 2027-01-01：窗口点选可能截到另一扇窗口
+
+- **复现**：官方 niri 26.12，红、绿两窗放在同一标签列，当前显示绿色。两个圆圈都画在绿色窗口上，点最上方的圆圈得到红色 PNG。另一次在两个独立列中从右窗按 `Left`、`Enter`，分两次分发得到左窗，同批分发得到右窗。
+- **原因**：niri 给隐藏标签也报告位置；`badges` 按 ID 排序后将重叠圆圈向下挪，用户看不到圆圈对应的窗口。键盘路径只存一个 `window_navigation`，`run_window_picker` 先处理确认，直接跳过了待执行的导航。
+- **修正与回归**：同一平铺列内报告相同纵坐标的标签，只显示已知的活动标签。按顺序处理导航和确认。嵌套 niri 验证绿色标签页只显示一个圆圈、点选得到绿色；同批 `Left`、`P` 得到左窗。确认时先核对全部已选 ID，关闭其中一个会报错且无成功输出。
+
+### 2027-01-01：缩放输出上直接启动窗口模式会被暗色遮罩覆盖
+
+- **复现**：官方 niri 26.12 嵌套输出 1280×800，1.5× 和 2× 的 `--window` 首屏均变暗、圆圈不可见，点击圆圈位置又能正常选中并恢复显示。普通模式按 `W` 和 1× 直启均正常。
+- **原因**：`preferred_scale` 调用 `queue_render(state, true)`，`render_scoped` 的全量分支绕过窗口绘制，提交长截图的暗色底图。鼠标输入区仍按窗口圆圈设置。
+- **修正与回归**：先按交互模式选择绘制路径，再处理重绘范围。重测 1.5× 和 2× 直启，第一次输入前圆圈可见且背景 RGB 仍为 `(64,64,64)`。
+
+### 2027-01-01：初次长截图在静止桌面上可能没有帧
+
+- **复现与原因**：嵌套 niri 26.12 的静止 3840×2160 桌面上，框选后不再触发画面变化就确认，旧版返回 `long capture produced no frames`。工作线程第一次请求也使用了 `copy_with_damage`，没有新损坏区域时一直等到取消。
+- **修正与回归**：UI 仅在已有同一抓取区域的有效帧时请求等待损坏，初次及区域改变时直接 `copy`。保留原先的干净区域握手、失效检查和限帧。静止测试输出 3719×2079 PNG。
+
+### 2027-01-01：原生逐窗截图会把每个窗口写入剪贴板历史
+
+- **复现与原因**：在隔离会话监听 `image/png`，两窗 `--url` 在文件地址之前发布了两张 PNG。`ScreenshotWindow` 的写盘和通知参数均不控制 niri 的剪贴板写入。
+- **修正与回归**：默认按十进制窗口 ID 通过 Wayland 直接取帧，仅发布最终结果。复测 `--url` 期间中间 PNG 为零，再用普通图像截图验证监听器有效。跨工作区红绿窗口按预期上下排列。IPC 对照构建保留原生副作用，运行时不可自动回退。
+
+### The transparent window picker made the native focus ring look inactive
+
+- **Context and cause**: The layer-shell surface needs keyboard focus for confirmation. Niri's `refresh_layout` uses a separate inactive appearance for this focus state; a smaller transparent surface would still take keyboard focus.
+- **Correction**: Read niri's existing appearance config and redraw the visible active outline for the IPC workspace's active window. The same config provides the radius for PNGs when native window capture omits `clip-to-geometry`.
+- **Prevention**: Compare pixels with the native outline on the official compositor, and check that empty confirmation resolves the workspace's active window even while the layer has keyboard focus.
+
+### Window screenshots: cross-monitor seams and jagged badges
+
+- **Context**: On live use the window collage did not align across monitors, and the round selection controls appeared too coarse.
+- **Root cause**: Cross-monitor composition grouped outputs by exact `x`, then joined groups at native size and aligned only their origins. Different dimensions left part of the join uncovered; staggered vertical displays could be placed side by side. The badge was capped at 36 logical pixels and drew hard-edged paths.
+- **Correction**: Choose seams from the actual output rectangles. Size badges to the display and rasterize antialiased paths directly in buffer pixels.
+- **Follow-up**: Fitting each group to the tallest raw PNG fixed alignment of the PNG bounds but changed the content scale. In the reported 2973×1112 collage one PNG had a 954×1072 body plus 20px of shadow on all sides (outer max alpha 38, inner max 255), so the other screen's windows were enlarged to 1112px high. On cross-output joins trim low-opacity padding using the IPC window body size, and scale by the output density alone. Real size differences can leave transparent space beyond the shared edge; do not fill it by scaling a neighbour.
+- **Prevention**: Assert seam pixels on both axes, include staggered outputs, mixed densities and an equal-size window with a shadow. Check intermediate badge edge coverage at low and high pixel sizes.
 
 ### 1. Documentation drift: project docs claimed long mode was unsupported while code implemented it
 

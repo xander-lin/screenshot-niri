@@ -4,6 +4,7 @@ use wayland_client::protocol::wl_shm::Format;
 
 use crate::image::Image;
 
+use super::parallel::helper_threads;
 use super::rgb::{crop_rgb_frame, validate_rgb_frame, RgbSource};
 use super::store::CanvasStore;
 use super::{
@@ -228,15 +229,11 @@ pub fn image_from_stitched_window_reusing(
 }
 
 
-/// Rows below this count stay on the serial path: the helper spawn costs more
-/// than the rows.
-const WINDOW_PARALLEL_MIN_PIXELS: u64 = 250_000;
-/// The preview draw is a write into one buffer; four helpers is enough to leave
-/// the single-core boost range and more only spreads the same memory traffic.
-const WINDOW_MAX_HELPERS: usize = 4;
+/// Minimum conversion work per thread, including the calling thread.
+const WINDOW_MIN_PIXELS_PER_THREAD: u64 = 250_000;
 
-/// One window row: the whole-window expansion, or the per-pixel form when the
-/// row is ragged (T/L/arch).
+/// One window row: a whole-window expansion or an expansion per captured span
+/// for a ragged row (T/L/arch).
 ///
 /// `row` is the whole canvas row when it was written and is resident; `None`
 /// leaves the row transparent. Returns whether the row is fully opaque, which
@@ -275,23 +272,23 @@ fn convert_window_row(
     // the gaps stay transparent rather than being filled with black. Clearing
     // first is what makes that true for a recycled buffer.
     dst.fill(0);
-    let Some(row) = row else {
+    let (Some(row), Some(RowCoverage::Spans(spans))) = (row, covered) else {
         return false;
     };
-    for column in 0..window.width {
-        let filled = covered.is_none_or(|row| row.contains(first + column));
-        if !filled {
-            continue;
+    let first_span = spans.partition_point(|&(_, end)| end <= first);
+    let first = first as usize;
+    // Ignore an incomplete RGB pixel at the end of a short source row.
+    let last = (last as usize).min(row.len() / 3);
+    for &(start, end) in &spans[first_span..] {
+        let start = (start as usize).max(first);
+        if start >= last {
+            break;
         }
-        let source = (window.x as usize + column as usize) * 3;
-        let Some(pixel) = row.get(source..source + 3) else {
-            continue;
-        };
-        let destination = column as usize * 4;
-        dst[destination] = pixel[2];
-        dst[destination + 1] = pixel[1];
-        dst[destination + 2] = pixel[0];
-        dst[destination + 3] = 255;
+        let end = (end as usize).min(last);
+        expand_row(
+            &mut dst[(start - first) * 4..(end - first) * 4],
+            &row[start * 3..end * 3],
+        );
     }
     false
 }
@@ -329,53 +326,49 @@ fn convert_window_parallel(
     stride: usize,
 ) -> Option<bool> {
     let pixels = u64::from(window.width) * u64::from(window.height);
-    if pixels < WINDOW_PARALLEL_MIN_PIXELS || window.height < 32 {
+    let threads = helper_threads(pixels, WINDOW_MIN_PIXELS_PER_THREAD);
+    if threads <= 1 || window.height < 32 {
         return None;
     }
-    let helpers = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1)
-        .min(WINDOW_MAX_HELPERS);
-    if helpers <= 1 {
-        return None;
-    }
+    convert_window_with_threads(frame, window, data, stride, threads)
+}
+
+fn convert_window_with_threads(
+    frame: &StitchedFrame,
+    window: &CanvasWindow,
+    data: &mut [u8],
+    stride: usize,
+    threads: usize,
+) -> Option<bool> {
     let y0 = window.y;
     let y1 = y0 + window.height as i32;
     let coverage = &frame.row_coverage[..];
     frame.store.with_resident_rows(y0, y1, |view| {
-        let rows_per_helper = (window.height as usize).div_ceil(helpers);
-        let bytes_per_helper = rows_per_helper * stride;
-        let mut opaque = true;
-        std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for (chunk_index, chunk) in data[..window.height as usize * stride]
-                .chunks_mut(bytes_per_helper)
-                .enumerate()
-            {
-                let window = *window;
-                handles.push(scope.spawn(move || {
-                    let first_row = chunk_index * rows_per_helper;
-                    let rows = chunk.len() / stride;
-                    let mut chunk_opaque = true;
-                    for offset in 0..rows {
-                        let row = first_row + offset;
-                        let canvas_y = window.y + row as i32;
-                        let dst = &mut chunk[offset * stride..(offset + 1) * stride];
-                        let covered = coverage.get(canvas_y as usize);
-                        let row_opaque = match view.row(canvas_y) {
-                            Some(line) => convert_window_row(dst, Some(line), &window, covered),
-                            None => convert_window_row(dst, None, &window, covered),
-                        };
-                        chunk_opaque &= row_opaque;
-                    }
-                    chunk_opaque
-                }));
+        let convert = |first_row: usize, chunk: &mut [u8]| {
+            let mut opaque = true;
+            for (offset, dst) in chunk.chunks_exact_mut(stride).enumerate() {
+                let canvas_y = y0 + (first_row + offset) as i32;
+                let covered = coverage.get(canvas_y as usize);
+                opaque &= convert_window_row(dst, view.row(canvas_y), window, covered);
             }
+            opaque
+        };
+        let rows = window.height as usize;
+        let rows_per_thread = rows.div_ceil(threads);
+        let bytes_per_thread = rows_per_thread * stride;
+        let (first, rest) = data[..rows * stride].split_at_mut(bytes_per_thread);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads - 1);
+            for (index, chunk) in rest.chunks_mut(bytes_per_thread).enumerate() {
+                let first_row = (index + 1) * rows_per_thread;
+                handles.push(scope.spawn(move || convert(first_row, chunk)));
+            }
+            let mut opaque = convert(0, first);
             for handle in handles {
                 opaque &= handle.join().expect("preview helper panicked");
             }
-        });
-        opaque
+            opaque
+        })
     })
 }
 
@@ -906,8 +899,8 @@ fn first_frame_store(frame: &RgbFrame) -> CanvasStore {
 #[cfg(test)]
 mod tests {
     use super::{
-        convert_window_parallel, convert_window_serial, expand_row, CanvasWindow, RowCoverage,
-        StitchedFrame,
+        convert_window_parallel, convert_window_row, convert_window_serial,
+        convert_window_with_threads, expand_row, CanvasWindow, RowCoverage, StitchedFrame,
     };
     use crate::stitch::RgbFrame;
 
@@ -936,21 +929,27 @@ mod tests {
         let width = 640;
         let height = 900;
         let mut frame = StitchedFrame::from_first_frame(&test_frame(width, height));
-        // One row captured only on its left half (an arch's leg), one never
-        // captured at all (the space between the legs).
-        frame.row_coverage[100] = RowCoverage::from_spans(&[(0, 300)], width);
-        frame.row_coverage[101] = RowCoverage::Empty;
-        let window = CanvasWindow { x: 0, y: 0, width, height: height - 100 };
-        let stride = width as usize * 4;
-
-        let mut serial = vec![0u8; stride * window.height as usize];
-        let mut split = vec![0u8; stride * window.height as usize];
-        let serial_opaque = convert_window_serial(&frame, &window, &mut serial, stride);
-        let split_opaque = convert_window_parallel(&frame, &window, &mut split, stride)
-            .expect("a 640x800 window must take the parallel path");
-        assert_eq!(serial_opaque, split_opaque);
-        assert_eq!(serial, split);
-        assert!(!serial_opaque, "a ragged canvas is not fully opaque");
+        let window = CanvasWindow { x: 7, y: 9, width: width - 11, height: 801 };
+        let stride = window.width as usize * 4;
+        let len = stride * window.height as usize + 32;
+        for opaque in [true, false] {
+            if !opaque {
+                // Leave the calling thread's rows opaque; holes in helper
+                // chunks still have to make the entire converted window ragged.
+                frame.row_coverage[411] = RowCoverage::from_spans(&[(0, 300)], width);
+                frame.row_coverage[809] = RowCoverage::Empty;
+            }
+            let mut serial = vec![123; len];
+            assert_eq!(convert_window_serial(&frame, &window, &mut serial, stride), opaque);
+            for threads in [2, 4] {
+                let mut split = vec![123; len];
+                let split_opaque = convert_window_with_threads(
+                    &frame, &window, &mut split, stride, threads,
+                );
+                assert_eq!(split_opaque, Some(opaque), "{threads} threads");
+                assert_eq!(serial, split, "{threads} threads");
+            }
+        }
 
         // A small window stays serial: the spawn would cost more than the rows.
         let small = CanvasWindow { x: 0, y: 0, width: 100, height: 100 };
@@ -961,6 +960,61 @@ mod tests {
             400
         )
         .is_none());
+    }
+
+    #[test]
+    fn window_row_matches_the_per_pixel_conversion() {
+        let window = CanvasWindow { x: 4, y: 0, width: 14, height: 1 };
+        let row = test_frame(24, 1).data;
+        let ragged = RowCoverage::Spans(vec![(0, 2), (3, 9), (11, 16), (17, 21), (23, 24)]);
+        let outside = RowCoverage::Spans(vec![(0, 4), (18, 24)]);
+        let covers_window = RowCoverage::Spans(vec![(3, 20)]);
+        let width = window.width as usize;
+        let full_row = Some(row.as_slice());
+        let mut dst = vec![123; width * 4 + 8];
+
+        for (case, source, coverage) in [
+            ("implicit full", full_row, None),
+            ("disjoint spans", full_row, Some(&ragged)),
+            ("span covers window", full_row, Some(&covers_window)),
+            ("short ragged row", Some(&row[..14 * 3 + 2]), Some(&ragged)),
+            ("row ends before window", Some(&row[..3 * 3]), Some(&ragged)),
+            ("spans outside window", full_row, Some(&outside)),
+            ("explicit full", full_row, Some(&RowCoverage::Full)),
+            ("empty coverage", full_row, Some(&RowCoverage::Empty)),
+            ("missing row", None, Some(&ragged)),
+        ] {
+            dst.fill(123);
+            let mut expected = vec![0; width * 4];
+            for (column, pixel) in expected.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let x = window.x as usize + column;
+                if coverage.is_none_or(|coverage| coverage.contains(x as u32)) {
+                    if let Some(rgb) = source.and_then(|row| row.get(x * 3..x * 3 + 3)) {
+                        pixel.copy_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
+                    }
+                }
+            }
+            let opaque = expected.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255);
+            assert_eq!(
+                convert_window_row(&mut dst[..width * 4], source, &window, coverage),
+                opaque,
+                "{case}"
+            );
+            assert_eq!(&dst[..width * 4], expected.as_slice(), "{case}");
+            assert_eq!(&dst[width * 4..], &[123; 8], "{case}");
+        }
+    }
+
+    #[test]
+    fn short_fully_covered_window_row_is_transparent() {
+        let window = CanvasWindow { x: 2, y: 0, width: 4, height: 1 };
+        let row = [42; 17];
+        let covers_window = RowCoverage::Spans(vec![(1, 6)]);
+        for coverage in [None, Some(&RowCoverage::Full), Some(&covers_window)] {
+            let mut dst = [123; 16];
+            assert!(!convert_window_row(&mut dst, Some(&row), &window, coverage));
+            assert_eq!(dst, [0; 16]);
+        }
     }
 
     #[test]

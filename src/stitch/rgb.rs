@@ -489,6 +489,20 @@ pub(super) fn rgb_frame_from_source_fused<S>(
 where
     S: RgbSource + Sync,
 {
+    let threads = helper_threads(
+        u64::from(source.width()) * u64::from(source.height()),
+        FUSED_MIN_PIXELS_PER_THREAD,
+    );
+    rgb_frame_from_source_fused_with_threads(source, buffer, layout, threads)
+}
+
+fn rgb_frame_from_source_fused_with_threads<S: RgbSource + Sync>(
+    source: &S,
+    buffer: Vec<u8>,
+    layout: BinLayout,
+    threads: usize,
+) -> Result<(RgbFrame, Vec<f32>), Box<dyn Error>>
+{
     validate_rgb_source(source)?;
     let (width, height) = (source.width(), source.height());
     let stride = width.checked_mul(3).ok_or("RGB stride overflow")?;
@@ -501,39 +515,33 @@ where
     let mut means = vec![0f32; height as usize * bins];
     let rows = height as usize;
 
-    let threads = helper_threads(
-        u64::from(width) * u64::from(height),
-        FUSED_MIN_PIXELS_PER_THREAD,
-    );
-    if threads <= 1 {
-        for y in 0..height {
-            let start = y as usize * stride as usize;
-            let row = &mut data[start..start + stride as usize];
-            source.row_rgb_into(0, y, width, row);
-            layout.means_into(row, &mut means[y as usize * bins..(y as usize + 1) * bins]);
+    let row_stride = stride as usize;
+    let convert = |first_row: usize, data: &mut [u8], means: &mut [f32]| {
+        for (offset, (row, row_means)) in data
+            .chunks_exact_mut(row_stride)
+            .zip(means.chunks_exact_mut(bins))
+            .enumerate()
+        {
+            source.row_rgb_into(0, (first_row + offset) as u32, width, row);
+            layout.means_into(row, row_means);
         }
+    };
+    if threads <= 1 {
+        convert(0, &mut data, &mut means);
     } else {
         let rows_per_thread = rows.div_ceil(threads);
+        let (first_data, rest_data) = data.split_at_mut(rows_per_thread * row_stride);
+        let (first_means, rest_means) = means.split_at_mut(rows_per_thread * bins);
         std::thread::scope(|scope| {
-            let mut data_rest = data.as_mut_slice();
-            let mut means_rest = means.as_mut_slice();
-            let mut first_row = 0usize;
-            while first_row < rows {
-                let take = rows_per_thread.min(rows - first_row);
-                let (row_data, next_data) = data_rest.split_at_mut(take * stride as usize);
-                let (row_means, next_means) = means_rest.split_at_mut(take * bins);
-                data_rest = next_data;
-                means_rest = next_means;
-                scope.spawn(move || {
-                    for local in 0..take {
-                        let y = (first_row + local) as u32;
-                        let row = &mut row_data[local * stride as usize..(local + 1) * stride as usize];
-                        source.row_rgb_into(0, y, width, row);
-                        layout.means_into(row, &mut row_means[local * bins..(local + 1) * bins]);
-                    }
-                });
-                first_row += take;
+            for (index, (data, means)) in rest_data
+                .chunks_mut(rows_per_thread * row_stride)
+                .zip(rest_means.chunks_mut(rows_per_thread * bins))
+                .enumerate()
+            {
+                let first_row = (index + 1) * rows_per_thread;
+                scope.spawn(move || convert(first_row, data, means));
             }
+            convert(0, first_data, first_means);
         });
     }
     Ok((
@@ -663,6 +671,36 @@ pub(super) fn crop_rgb_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_fused_conversion_matches_serial_pixels_and_means() {
+        let (width, height) = (97, 11);
+        let stride = width * 4;
+        let image = Image {
+            width,
+            height,
+            stride,
+            format: Format::Argb8888,
+            data: (0..stride * height).map(|i| (i * 37 % 251) as u8).collect(),
+        };
+        let source = ImageRgbView::new(&image).unwrap();
+        let layout = BinLayout::for_across(width).unwrap();
+        let bins = layout.bins() as usize;
+        let mut expected_means = vec![0.0; height as usize * bins];
+        let expected = rgb_frame_from_source_reusing_with(&source, Vec::new(), |y, row| {
+            let start = y as usize * bins;
+            layout.means_into(row, &mut expected_means[start..start + bins]);
+        })
+        .unwrap();
+
+        for threads in [1, 2, 4] {
+            let reused = vec![255; expected.data.len() + 10];
+            let (frame, means) =
+                rgb_frame_from_source_fused_with_threads(&source, reused, layout, threads).unwrap();
+            assert_eq!(frame.data, expected.data, "{threads} threads");
+            assert_eq!(means, expected_means, "{threads} threads");
+        }
+    }
 
     /// The duplicate and contrast checks read their samples a row at a time.
     /// That is an access-path change only if it returns exactly what the

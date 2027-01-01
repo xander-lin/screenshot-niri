@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::error::Error;
 use std::time::Duration;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -13,6 +14,8 @@ use wayland_client::protocol::{
     wl_seat::{self, Capability, WlSeat},
     wl_shm::{Format, WlShm},
     wl_shm_pool::WlShmPool,
+    wl_subcompositor::WlSubcompositor,
+    wl_subsurface::WlSubsurface,
     wl_surface::WlSurface,
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle, WEnum};
@@ -33,27 +36,23 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
 };
 
+use crate::config::shortcuts::{
+    Shortcuts, KEY_C, KEY_DIGIT_FIRST, KEY_DIGIT_LAST, KEY_DOWN, KEY_E, KEY_ENTER, KEY_ESC, KEY_H,
+    KEY_KPENTER, KEY_L, KEY_LEFT, KEY_P, KEY_R, KEY_RIGHT, KEY_S, KEY_SPACE, KEY_UP, KEY_W, KEY_ZERO,
+};
+use crate::config::Config;
 use crate::geometry::{LogicalRect, OutputInfo, SelectedViewport};
 use crate::image::Image;
-use crate::wayland::screencopy::CapturedOutput;
+use crate::stitch::parallel::helper_threads;
+use crate::wayland::screencopy::{swaps_axes, CapturedOutput};
+use std::collections::{HashSet, VecDeque};
+
+pub(crate) mod badge;
+mod window;
+pub(crate) use window::{NativeHighlight, PickerLayout, WindowBadge, WindowNavigation, WindowOutcome};
+use window::{WindowFrame, WindowPicker};
 
 const BTN_LEFT: u32 = 0x110;
-const KEY_ESC: u32 = 1;
-const KEY_L: u32 = 38;
-const KEY_H: u32 = 35;
-const KEY_E: u32 = 18;
-const KEY_ENTER: u32 = 28;
-const KEY_SPACE: u32 = 57;
-const KEY_DOWN: u32 = 108;
-const KEY_UP: u32 = 103;
-const KEY_LEFT: u32 = 105;
-const KEY_RIGHT: u32 = 106;
-const KEY_R: u32 = 19;
-/// `0` (evdev keycode): capture every screen as one image. Sits next to the
-/// `1`-`9` full-output keys, which start at `KEY_DIGIT_FIRST`.
-const KEY_ZERO: u32 = 11;
-const KEY_DIGIT_FIRST: u32 = 2;
-const KEY_DIGIT_LAST: u32 = 10;
 /// Buffers per overlay: two — one on screen, one committed and awaiting display.
 ///
 /// The overlay only ever paints a dim mask, a hole, a border and the stitched
@@ -88,7 +87,23 @@ const OVERLAY_BORDER_WHITE_RED_BGRA: [u8; 4] = [128, 128, 255, 255];
 pub enum SelectionOutcome {
     Selected(SelectedViewport),
     LongModeRequested(SelectedViewport),
+    WindowModeRequested,
     Cancelled,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureAction {
+    #[default]
+    Save,
+    Edit,
+    Pin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowAction {
+    Open,
+    Confirm,
+    ReturnToNormal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,17 +176,12 @@ struct OverlayBuffer {
     available: bool,
     initialized: bool,
     last_selected: Option<LogicalRect>,
+    screen_badge: Option<ScreenBadge>,
+    /// Window-picker pixels to clear before this buffer is reused. Fresh SHM is zeroed.
+    window_footprint: Vec<LogicalRect>,
     /// UiState::live_state_seq value this buffer was last committed with.
     live_seq: u64,
-    /// The dim/hole layout currently under this buffer's pixels.
-    ///
-    /// The base is one uniform colour outside the hole and transparent inside
-    /// it (`draw_live_base`), so it is never cached: a buffer whose key still
-    /// matches keeps its base, and only the pixels painted over it are
-    /// restored. A key mismatch redraws the mask in place.
-    base_key: Option<(i32, i32, Option<LogicalRect>)>,
-    /// What the last commit painted over that base.
-    painted: Painted,
+    live_paint: LivePaint,
 }
 
 impl Drop for OverlayBuffer {
@@ -196,12 +206,7 @@ struct OutputRuntime {
     info: OutputInfo,
     output: WlOutput,
     xdg_output: Option<ZxdgOutputV1>,
-    /// Pixel size of the output's current mode (`wl_output.mode`), which is the
-    /// grid the compositor scans out. `wl_output.scale` cannot say this: it is
-    /// an integer hint, while a 1.5-scaled 1920x1080 output reports scale 2 for
-    /// a 1280x720 logical size. Long capture starts without a frozen frame, so
-    /// this is the only density source it has before the first capture arrives.
-    mode_pixels: Option<(i32, i32)>,
+    size: OutputSizeSource,
     /// Where the compositor placed this output, from both sources that report
     /// it. Kept as a field so the resolution can be tested without standing up
     /// Wayland proxies.
@@ -214,6 +219,13 @@ impl OutputRuntime {
         if let Some((x, y)) = self.position.resolve() {
             self.info.logical.x = x;
             self.info.logical.y = y;
+        }
+    }
+
+    fn resolve_logical_size(&mut self) {
+        if let Some((width, height)) = self.size.logical() {
+            self.info.logical.width = width;
+            self.info.logical.height = height;
         }
     }
 }
@@ -254,14 +266,35 @@ impl OutputPositionSource {
     }
 }
 
+#[derive(Default)]
+struct OutputSizeSource {
+    /// Current mode in native axes, before the geometry transform.
+    native_mode: Option<(i32, i32)>,
+    transform: Option<wl_output::Transform>,
+    xdg_logical: Option<(i32, i32)>,
+}
+
+impl OutputSizeSource {
+    fn display_mode(&self) -> Option<(i32, i32)> {
+        let (width, height) = self.native_mode?;
+        if self.transform.is_some_and(swaps_axes) {
+            Some((height, width))
+        } else {
+            Some((width, height))
+        }
+    }
+
+    fn logical(&self) -> Option<(i32, i32)> {
+        // Without xdg_output, keep the pixel-size fallback in display axes.
+        self.xdg_logical.or_else(|| self.display_mode())
+    }
+}
+
 struct OverlaySurface {
     output_name: u32,
-    /// Declared before the surface so these are destroyed first: both are
-    /// bound to the wl_surface they were created from.
     viewport: Option<WpViewport>,
     /// Kept alive for the surface's lifetime so `preferred_scale` events keep
     /// arriving; nothing reads the proxy itself after construction.
-    #[cfg_attr(not(feature = "trace-logs"), allow(dead_code))]
     fractional_scale: Option<WpFractionalScaleV1>,
     /// Output's preferred scale in 120ths (wp_fractional_scale_v1); 120 until
     /// the compositor says otherwise.
@@ -270,6 +303,11 @@ struct OverlaySurface {
     layer_surface: ZwlrLayerSurfaceV1,
     buffers: Vec<OverlayBuffer>,
     render_cache: Option<OverlayRenderCache>,
+    /// Last numbered badge committed to the surface, possibly from a different buffer.
+    screen_badge: Option<ScreenBadge>,
+    /// Badges and their selection state in the last committed window frame.
+    window_frame: Option<WindowFrame>,
+    compact_window: Option<window::CompactOverlay>,
     /// Buffer size in pixels. On a fractionally scaled output this is the
     /// frozen capture's pixel size (larger than the logical size), so the
     /// frozen image is displayed one buffer pixel per output pixel; a
@@ -294,7 +332,7 @@ struct OverlaySurface {
 /// It used to hold two whole buffers of pixels — `base` (the frozen frame) and
 /// `dimmed` (that frame composited under the dim mask) — 8.1 MB each per output
 /// at 1920x1080. Neither is storage: `base` is the frozen capture itself
-/// (sampled through `frozen_pixel`, an identity when the buffer and the capture
+/// (sampled directly, an identity when the buffer and the capture
 /// share a grid) and `dimmed` is `base` composited under one constant mask. On a
 /// two-output session that was 33 MB of duplication, and `H` rebuilt all of it on
 /// every press. Both are now computed per pixel from the frozen frame, which the
@@ -316,101 +354,151 @@ struct FrozenOutput {
     cursor_delta: CursorDelta,
 }
 
-/// Pixels where the with-cursor capture differs from the without-cursor one.
-///
-/// The two frames are captured back to back and differ only where the
-/// compositor drew the cursor: measured 1 440–2 706 pixels of 2 073 600 on a
-/// 1920x1080 output (0.07–0.13%), so 8.3 MB → 11–22 KB. Storing the second
-/// capture whole — which is what this replaces — cost 16.6 MB on a two-output
-/// session for a patch the size of a mouse pointer.
-///
-/// The patch is deliberately *not* assumed to be only the cursor: it records
-/// every pixel that differs, so a caret that blinked or a clock that ticked
-/// between the two captures is reproduced exactly rather than being dropped
-/// from the frame the user is about to cut. The bounding box is kept because it
-/// is the cursor's footprint — it is what the two captures differ by — and it
-/// bounds the work when a frame is needed for one region only.
-struct CursorDelta {
-    /// Differing pixels per capture row, sorted by x. Rows with none are
-    /// omitted, which is almost all of them.
-    rows: Vec<(u32, Vec<(u32, [u8; 4])>)>,
-    /// Bounding box of every recorded pixel: `(x, y, width, height)`.
-    ///
-    /// The cursor's footprint, and what makes the patch's size legible in a
-    /// trace or a failure message. Nothing reads it to decide anything.
-    #[cfg_attr(not(test), allow(dead_code))]
-    bounds: Option<(i32, i32, i32, i32)>,
-    /// Bytes this patch occupies, for the memory report.
-    #[cfg_attr(not(test), allow(dead_code))]
-    bytes: usize,
+type CursorPixel = (u32, [u8; 4]);
+type CursorPatchRow = (u32, Vec<CursorPixel>);
+
+/// A static desktop generally differs only under the pointer. Video and fast
+/// scrolling can change most of the frame; keep the original second capture
+/// in that case, since each sparse entry costs more than one pixel.
+enum CursorDelta {
+    /// Only changed rows, with every differing pixel sorted by x.
+    Sparse(Vec<CursorPatchRow>),
+    Dense(Vec<u8>),
+}
+
+#[derive(Clone, Copy)]
+enum CursorRow<'a> {
+    Unchanged,
+    Sparse(&'a [CursorPixel]),
+    Dense(&'a [u8]),
+}
+
+impl CursorRow<'_> {
+    fn pixel(self, base: Option<&[u8]>, offset: usize) -> [u8; 4] {
+        let Some(base) = base.and_then(|row| row.get(offset..offset + 4)) else {
+            return [0, 0, 0, 255];
+        };
+        match self {
+            Self::Unchanged => {}
+            Self::Sparse(pixels) => {
+                let x = (offset / 4) as u32;
+                if let Ok(index) = pixels.binary_search_by_key(&x, |(x, _)| *x) {
+                    return pixels[index].1;
+                }
+            }
+            Self::Dense(row) => {
+                let cursor = &row[offset..offset + 4];
+                // As on the sparse path, changed pixels keep all four bytes
+                // and unchanged desktop pixels are drawn opaque.
+                if cursor[3] == 255 || cursor != base {
+                    return [cursor[0], cursor[1], cursor[2], cursor[3]];
+                }
+            }
+        }
+        [base[0], base[1], base[2], 255]
+    }
 }
 
 impl CursorDelta {
-    const EMPTY: CursorDelta = CursorDelta { rows: Vec::new(), bounds: None, bytes: 0 };
+    const EMPTY: Self = Self::Sparse(Vec::new());
 
-    /// Records every pixel where `other` differs from `base`.
-    ///
-    /// `base` and `other` must share a geometry; a mismatch records nothing and
-    /// leaves the caller on the base frame, which is the safe direction (the
-    /// cursor is not in the picture, rather than the picture being wrong).
-    fn between(base: &FrozenOutput, other: &FrozenOutput) -> CursorDelta {
-        if (base.width, base.height, base.stride) != (other.width, other.height, other.stride) {
-            return CursorDelta::EMPTY;
-        }
-        let mut rows: Vec<(u32, Vec<(u32, [u8; 4])>)> = Vec::new();
-        let mut min_x = i32::MAX;
-        let mut min_y = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut max_y = i32::MIN;
-        let mut bytes = 0usize;
-        for y in 0..base.height as u32 {
-            let row_start = y as usize * base.stride as usize;
-            let mut pixels: Vec<(u32, [u8; 4])> = Vec::new();
-            for x in 0..base.width as u32 {
-                let offset = row_start + x as usize * 4;
-                let (Some(a), Some(b)) = (
-                    base.data.get(offset..offset + 4),
-                    other.data.get(offset..offset + 4),
-                ) else {
-                    continue;
-                };
-                if a == b {
-                    continue;
-                }
-                let pixel = [b[0], b[1], b[2], b[3]];
-                pixels.push((x, pixel));
-                bytes += std::mem::size_of::<(u32, [u8; 4])>();
-                min_x = min_x.min(x as i32);
-                min_y = min_y.min(y as i32);
-                max_x = max_x.max(x as i32);
-                max_y = max_y.max(y as i32);
-            }
-            if !pixels.is_empty() {
-                rows.push((y, pixels));
-            }
-        }
-        let bounds = (min_y != i32::MAX).then(|| (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1));
-        CursorDelta { rows, bounds, bytes }
+    /// Limit temporary sparse allocations to half of the visible frame, up
+    /// to 1 MiB. Ordinary pointer patches on 1080p carry only 11–22 KiB of
+    /// pixel entries; the cap also bounds work if the whole screen changes.
+    fn sparse_budget(width: u32, height: u32) -> usize {
+        (width as usize * height as usize * 2).min(1024 * 1024)
     }
 
-    /// The pixels this patch replaces on capture row `y`.
-    fn row(&self, y: u32) -> Option<&[(u32, [u8; 4])]> {
-        if self.rows.is_empty() {
+    fn between(base: &Image, other: Cow<'_, Image>) -> Self {
+        if (base.width, base.height, base.stride) != (other.width, other.height, other.stride) {
+            return Self::EMPTY;
+        }
+        if let Some(rows) = Self::sparse_patch(base, &other) {
+            return Self::Sparse(rows);
+        }
+
+        // The sparse allocations have already been dropped. With owned input
+        // this just takes the original allocation; borrowed input clones here.
+        let pixel_bytes = base.width as usize * 4;
+        let stride = base.stride as usize;
+        let byte_len = stride * base.height as usize;
+        let mut data = match other {
+            Cow::Owned(image) => image.data,
+            Cow::Borrowed(image) => image.data[..byte_len].to_vec(),
+        };
+        data.truncate(byte_len);
+        if stride > pixel_bytes {
+            // Sparse patches never touched padding. Keep the same exported
+            // bytes for callers that inspect the padded rows.
+            for (base, cursor) in base.data.chunks_exact(stride).zip(data.chunks_exact_mut(stride)) {
+                cursor[pixel_bytes..].copy_from_slice(&base[pixel_bytes..]);
+            }
+        }
+        Self::Dense(data)
+    }
+
+    /// `None` means the next sparse allocation would exceed the budget. The
+    /// caller validates both frames before comparing their visible rows.
+    fn sparse_patch(base: &Image, other: &Image) -> Option<Vec<CursorPatchRow>> {
+        let stride = base.stride as usize;
+        let pixel_bytes = base.width as usize * 4;
+        let mut budget = Self::sparse_budget(base.width, base.height);
+        let mut rows = Vec::new();
+        for y in 0..base.height {
+            let start = y as usize * stride;
+            let visible = start..start + pixel_bytes;
+            let base_row = &base.data[visible.clone()];
+            let other_row = &other.data[visible];
+            if base_row == other_row {
+                continue;
+            }
+            let mut pixels = Vec::new();
+            let pairs = base_row.as_chunks::<4>().0.iter().zip(other_row.as_chunks::<4>().0);
+            for (x, (base, other)) in pairs.enumerate() {
+                if base != other {
+                    push_with_cursor_budget(&mut pixels, (x as u32, *other), &mut budget)?;
+                }
+            }
+            push_with_cursor_budget(&mut rows, (y, pixels), &mut budget)?;
+        }
+        Some(rows)
+    }
+
+    fn row(&self, y: usize, bytes: std::ops::Range<usize>) -> CursorRow<'_> {
+        match self {
+            Self::Sparse(rows) => rows.binary_search_by_key(&(y as u32), |(row, _)| *row)
+                .map_or(CursorRow::Unchanged, |index| CursorRow::Sparse(&rows[index].1)),
+            Self::Dense(data) => data.get(bytes).map_or(CursorRow::Unchanged, CursorRow::Dense),
+        }
+    }
+}
+
+/// Bound the actual capacities of both the row table and its pixel vectors,
+/// including unused slots from growing either vector.
+fn push_with_cursor_budget<T>(values: &mut Vec<T>, value: T, budget: &mut usize) -> Option<()> {
+    if values.len() == values.capacity() {
+        let item_size = std::mem::size_of::<T>();
+        let old_capacity = values.capacity();
+        let grow_by = old_capacity.max(4).min(*budget / item_size);
+        if grow_by == 0 {
             return None;
         }
-        self.rows
-            .binary_search_by_key(&y, |(row, _)| *row)
-            .ok()
-            .map(|index| self.rows[index].1.as_slice())
+        values.try_reserve_exact(grow_by).ok()?;
+        *budget = budget.checked_sub((values.capacity() - old_capacity) * item_size)?;
     }
-
-    fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
+    values.push(value);
+    Some(())
 }
 
 impl Drop for OverlaySurface {
     fn drop(&mut self) {
+        drop(self.compact_window.take());
+        if let Some(viewport) = &self.viewport {
+            viewport.destroy();
+        }
+        if let Some(scale) = &self.fractional_scale {
+            scale.destroy();
+        }
         self.layer_surface.destroy();
         self.surface.destroy();
     }
@@ -418,6 +506,7 @@ impl Drop for OverlaySurface {
 
 struct UiState {
     compositor: Option<WlCompositor>,
+    subcompositor: Option<WlSubcompositor>,
     shm: Option<WlShm>,
     layer_shell: Option<ZwlrLayerShellV1>,
     xdg_output_manager: Option<ZxdgOutputManagerV1>,
@@ -431,10 +520,10 @@ struct UiState {
     seat: Option<WlSeat>,
     pointer: Option<WlPointer>,
     keyboard: Option<WlKeyboard>,
+    shortcuts: Shortcuts,
     outputs: Vec<OutputRuntime>,
-    /// One frozen frame per output: the without-cursor capture, plus the patch
-    /// that turns it into the with-cursor one. `screenshot_cursor_hidden` picks
-    /// which to draw; see `frozen_for_output`.
+    /// One base frame per output plus its cursor variant. The variant is
+    /// usually sparse and selected by `screenshot_cursor_hidden`.
     frozen_outputs: Vec<FrozenOutput>,
     overlays: Vec<OverlaySurface>,
     pointer_output_name: Option<u32>,
@@ -443,6 +532,16 @@ struct UiState {
     pointer_x: i32,
     pointer_y: i32,
     drag: DragState,
+    /// Set only after confirmation, including Save. Later input in the same
+    /// dispatch batch must not change the confirmed geometry or action.
+    capture_action: Option<CaptureAction>,
+    screen_picker: bool,
+    selected_screens: HashSet<u32>,
+    pressed_screen_badge: Option<u32>,
+    screen_viewport: Option<SelectedViewport>,
+    window_action: Option<WindowAction>,
+    window_picker: Option<WindowPicker>,
+    window_navigation: VecDeque<WindowNavigation>,
     long_requested: bool,
     long_finish_requested: bool,
     long_direction: Option<SearchDirection>,
@@ -469,7 +568,7 @@ struct UiState {
     render_requested: Option<bool>,
     /// When the overlay last committed, for the rate limit above.
     last_render: Option<std::time::Instant>,
-    /// Selection-box edit mode (toggled with E). While set, the four box
+    /// Selection-box edit mode (toggled with C). While set, the four box
     /// edges have snap targets and can be dragged to resize the box.
     editing: bool,
     edit_drag: Option<EditDrag>,
@@ -512,6 +611,7 @@ impl UiState {
     fn unbound(frozen_outputs: Vec<FrozenOutput>, long_mode: bool, border_width: i32) -> Self {
         Self {
             compositor: None,
+            subcompositor: None,
             shm: None,
             layer_shell: None,
             xdg_output_manager: None,
@@ -520,6 +620,7 @@ impl UiState {
             seat: None,
             pointer: None,
             keyboard: None,
+            shortcuts: Shortcuts::default(),
             outputs: Vec::new(),
             frozen_outputs,
             overlays: Vec::new(),
@@ -529,6 +630,14 @@ impl UiState {
             pointer_x: 0,
             pointer_y: 0,
             drag: DragState::Idle,
+            capture_action: None,
+            screen_picker: false,
+            selected_screens: HashSet::new(),
+            pressed_screen_badge: None,
+            screen_viewport: None,
+            window_action: None,
+            window_picker: None,
+            window_navigation: VecDeque::new(),
             long_requested: false,
             long_finish_requested: false,
             long_direction: None,
@@ -556,9 +665,63 @@ impl UiState {
         self.outputs.iter().map(|output| output.info).collect()
     }
 
+    fn input_locked(&self) -> bool {
+        self.capture_action.is_some()
+            || self.drag == DragState::Cancelled
+            || self.window_action == Some(WindowAction::ReturnToNormal)
+    }
+
     fn selected_viewport(&self) -> Result<SelectedViewport, Box<dyn Error>> {
         let rect = self.drag.selected_rect().ok_or("selection finished without a rectangle")?;
         Ok(SelectedViewport::from_outputs(rect, &self.output_infos())?)
+    }
+
+    fn confirm_screen_viewport(&mut self, viewport: Option<SelectedViewport>, action: CaptureAction) {
+        if let Some(viewport) = viewport {
+            self.screen_viewport = Some(viewport);
+            self.capture_action = Some(action);
+        }
+    }
+
+    fn screen_badges_visible(&self) -> bool {
+        self.screen_picker && !self.long_mode && !self.editing
+            && (self.drag == DragState::Idle || self.pressed_screen_badge.is_some())
+    }
+
+    fn screen_badge_at(&self, x: i32, y: i32) -> Option<u32> {
+        let name = self.pointer_output_name?;
+        let output = self.outputs.iter().find(|o| o.info.global_name == name)?;
+        let rect = screen_badge_rect(output.info.logical)?;
+        badge::contains(rect, x, y).then_some(name)
+    }
+
+    fn cancel_badge_click_on_drag(&mut self, x: i32, y: i32) {
+        if let DragState::Dragging { origin_x, origin_y, .. } = self.drag {
+            if x.abs_diff(origin_x).max(y.abs_diff(origin_y)) >= 4 {
+                self.pressed_screen_badge = None;
+            }
+        }
+    }
+
+    fn release_screen_badge(&mut self, x: i32, y: i32) -> bool {
+        self.cancel_badge_click_on_drag(x, y);
+        let Some(name) = self.pressed_screen_badge.take() else { return false };
+        if !self.toggle_screen_badge(name, self.screen_badge_at(x, y)) {
+            return false;
+        }
+        self.drag = DragState::Idle;
+        self.selection_anchor = None;
+        true
+    }
+
+    fn toggle_screen_badge(&mut self, pressed: u32, released: Option<u32>) -> bool {
+        if released != Some(pressed) {
+            return false;
+        }
+        if !self.selected_screens.remove(&pressed) {
+            self.selected_screens.insert(pressed);
+        }
+        true
     }
 
     fn pointer_global_position(&self) -> Option<(i32, i32)> {
@@ -670,7 +833,7 @@ fn border_color_for(
 /// drag is in progress, and any frame exposed to changed geometry is
 /// invalidated before it can reach the stitcher.
 fn ui_render_selection(state: &UiState) -> Option<LogicalRect> {
-    let current = state.drag.current_rect();
+    let current = if state.pressed_screen_badge.is_some() { None } else { state.drag.current_rect() };
     match (current, state.capture_pending) {
         (Some(current), Some(pending)) => Some(rect_union(current, pending)),
         (current, pending) => current.or(pending),
@@ -876,8 +1039,21 @@ pub struct SelectionSession {
 }
 
 impl SelectionSession {
+    pub(crate) fn new_window(config: &Config) -> Result<Self, Box<dyn Error>> {
+        Self::new_internal(Vec::new(), false, true, config.border_width, config.shortcuts)
+    }
+
+    pub(crate) fn clear_window_request(&mut self) {
+        self.state.window_action = None;
+        self.state.window_navigation.clear();
+    }
+
     pub fn new_long(border_width: i32) -> Result<Self, Box<dyn Error>> {
-        Self::new_internal(None, None, true, border_width)
+        Self::new_internal(Vec::new(), true, false, border_width, Shortcuts::default())
+    }
+
+    pub fn new_long_with_config(config: &Config) -> Result<Self, Box<dyn Error>> {
+        Self::new_internal(Vec::new(), true, false, config.border_width, config.shortcuts)
     }
 
     pub fn with_frozen_pair(
@@ -885,35 +1061,48 @@ impl SelectionSession {
         frozen_outputs_without_cursor: &[CapturedOutput],
         border_width: i32,
     ) -> Result<Self, Box<dyn Error>> {
-        Self::new_internal(Some(frozen_outputs), Some(frozen_outputs_without_cursor), false, border_width)
+        fn borrow(capture: &CapturedOutput) -> (u32, Cow<'_, Image>) {
+            (capture.output_name, Cow::Borrowed(&capture.image))
+        }
+        let frozen_outputs = frozen_outputs_from_captures(
+            frozen_outputs.iter().map(borrow).collect(),
+            frozen_outputs_without_cursor.iter().map(borrow).collect(),
+        )?;
+        Self::new_internal(frozen_outputs, false, false, border_width, Shortcuts::default())
+    }
+
+    pub(crate) fn with_owned_frozen_pair(
+        with_cursor: Vec<CapturedOutput>,
+        without_cursor: Vec<CapturedOutput>,
+        config: &Config,
+    ) -> Result<Self, Box<dyn Error>> {
+        let own = |capture: CapturedOutput| (capture.output_name, Cow::Owned(capture.image));
+        let frozen_outputs = frozen_outputs_from_captures(
+            with_cursor.into_iter().map(own).collect(),
+            without_cursor.into_iter().map(own).collect(),
+        )?;
+        Self::new_internal(frozen_outputs, false, false, config.border_width, config.shortcuts)
     }
 
     fn new_internal(
-        frozen_outputs: Option<&[CapturedOutput]>,
-        frozen_outputs_without_cursor: Option<&[CapturedOutput]>,
+        frozen_outputs: Vec<FrozenOutput>,
         long_mode: bool,
+        window_mode: bool,
         border_width: i32,
+        shortcuts: Shortcuts,
     ) -> Result<Self, Box<dyn Error>> {
         let conn = Connection::connect_to_env()?;
         let mut event_queue = conn.new_event_queue::<UiState>();
         let qh = event_queue.handle();
-        // The pair is folded into one list here: the with-cursor capture
-        // becomes the patch on the without-cursor frame, not a second frame.
-        let frozen_outputs = match frozen_outputs {
-            Some(captures) => frozen_outputs_from_captures(
-                captures,
-                frozen_outputs_without_cursor.unwrap_or(&[]),
-            )?,
-            None => match frozen_outputs_without_cursor {
-                Some(captures) => frozen_outputs_from_captures(captures, &[])?,
-                None => Vec::new(),
-            },
-        };
         let mut state = UiState::unbound(
             frozen_outputs,
             long_mode,
             border_width,
         );
+        state.shortcuts = shortcuts;
+        if window_mode {
+            state.window_picker = Some(WindowPicker::default());
+        }
 
         conn.display().get_registry(&qh, ());
         event_queue.roundtrip(&mut state)?;
@@ -958,11 +1147,19 @@ impl SelectionSession {
         self.event_queue.dispatch_pending(&mut self.state)?;
         if self.state.drag == DragState::Cancelled {
             Ok(SelectionOutcome::Cancelled)
+        } else if let Some(viewport) = self.state.screen_viewport.take() {
+            Ok(SelectionOutcome::Selected(viewport))
+        } else if self.state.window_action == Some(WindowAction::Open) {
+            Ok(SelectionOutcome::WindowModeRequested)
         } else if self.state.long_requested {
             Ok(SelectionOutcome::LongModeRequested(self.state.selected_viewport()?))
         } else {
             Ok(SelectionOutcome::Selected(self.state.selected_viewport()?))
         }
+    }
+
+    pub(crate) fn capture_action(&self) -> CaptureAction {
+        self.state.capture_action.unwrap_or_default()
     }
 
     /// Current selection rectangle once a selection exists, live-updated by
@@ -999,6 +1196,7 @@ impl SelectionSession {
     ) -> Result<(), Box<dyn Error>> {
         let qh = self.event_queue.handle();
         self.state.drag = DragState::Finished(viewport.rect);
+        self.state.capture_action = None;
         self.state.long_requested = false;
         self.state.long_finish_requested = false;
         self.state.long_direction = None;
@@ -1088,11 +1286,8 @@ impl SelectionSession {
     /// The frozen frames the session is displaying, in the form the PNG
     /// compositor wants.
     ///
-    /// The session stored them as the without-cursor capture plus a cursor
-    /// patch, and the caller already handed over the two full-frame sets it
-    /// captured. Materialising the shown frame here — with the patch applied
-    /// when the user asked for the cursor — keeps one source of truth for what
-    /// was on screen, and costs one frame's pixels once, at the end.
+    /// Copies the displayed frame for callers that retain the session. The
+    /// cursor variant can come from either a patch or the stored second frame.
     pub fn frozen_captures_for_output(&self) -> Vec<CapturedOutput> {
         let with_cursor = !self.state.screenshot_cursor_hidden;
         self.state
@@ -1102,6 +1297,20 @@ impl SelectionSession {
                 output_name: frozen.info.global_name,
                 image: frozen.to_image(with_cursor),
             })
+            .collect()
+    }
+
+    /// Hands off the selected buffers for encoding. The overlay is closed
+    /// after this, so neither the unselected frames nor the unused cursor data
+    /// need to stay alive.
+    pub(crate) fn take_frozen_captures(&mut self, viewport: &SelectedViewport) -> Vec<CapturedOutput> {
+        let with_cursor = !self.state.screenshot_cursor_hidden;
+        std::mem::take(&mut self.state.frozen_outputs)
+            .into_iter()
+            .filter(|frozen| {
+                viewport.regions.iter().any(|region| region.output_global_name == frozen.info.global_name)
+            })
+            .map(|frozen| frozen.into_capture(with_cursor))
             .collect()
     }
 
@@ -1151,6 +1360,7 @@ impl SelectionSession {
     }
 
     pub fn dispatch_poll(&mut self, timeout_ms: i32) -> Result<(), Box<dyn Error>> {
+        use wayland_client::backend::WaylandError;
         if self.event_queue.dispatch_pending(&mut self.state)? > 0 {
             // The events just dispatched can have asked for a redraw (a pointer
             // drag, a key). Long capture drives this session with `dispatch_poll`
@@ -1161,14 +1371,21 @@ impl SelectionSession {
             flush_render_request(&mut self.state);
             return Ok(());
         }
-        self.event_queue.flush()?;
+        let mut events = libc::POLLIN;
+        match self.event_queue.flush() {
+            Ok(()) => {}
+            Err(WaylandError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                events |= libc::POLLOUT;
+            }
+            Err(err) => return Err(err.into()),
+        }
         let Some(guard) = self.event_queue.prepare_read() else {
             return Ok(());
         };
         let fd = guard.connection_fd().as_raw_fd();
         let mut poll_fd = libc::pollfd {
             fd,
-            events: libc::POLLIN | libc::POLLERR,
+            events,
             revents: 0,
         };
         loop {
@@ -1186,7 +1403,21 @@ impl SelectionSession {
                 return Err(err.into());
             }
         }
-        guard.read()?;
+        if poll_fd.revents & libc::POLLNVAL != 0 {
+            return Err("invalid Wayland connection descriptor".into());
+        }
+        if poll_fd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+            // Retiring a child buffer can leave only delete_id/release messages
+            // for already-destroyed objects. The backend consumes those without
+            // dispatching a UI event and may then report WouldBlock.
+            match guard.read() {
+                Ok(_) => {}
+                Err(WaylandError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            drop(guard); // Writable only; the next iteration retries flush.
+        }
         self.event_queue.dispatch_pending(&mut self.state)?;
         flush_render_request(&mut self.state);
         Ok(())
@@ -1279,6 +1510,9 @@ impl SelectionSession {
     }
 
     pub fn close(self) -> Result<(), Box<dyn Error>> {
+        if self.state.window_picker.is_some() {
+            return self.close_window_picker();
+        }
         drop(self.state);
         drop(self.event_queue);
         let _ = self.conn.flush();
@@ -1289,7 +1523,8 @@ impl SelectionSession {
 /// The interactive selection loop keeps running while a drag is in progress
 /// or while edit mode holds a finished rectangle open for adjustment.
 fn selection_loop_active(state: &UiState) -> bool {
-    !state.drag.is_terminal() || state.editing
+    state.screen_viewport.is_none() && state.window_action != Some(WindowAction::Open)
+        && (!state.drag.is_terminal() || state.editing)
 }
 
 fn create_overlays(state: &mut UiState, qh: &QueueHandle<UiState>) -> Result<(), Box<dyn Error>> {
@@ -1323,6 +1558,9 @@ fn create_overlays(state: &mut UiState, qh: &QueueHandle<UiState>) -> Result<(),
             layer_surface,
             buffers: Vec::new(),
             render_cache: None,
+            screen_badge: None,
+            window_frame: None,
+            compact_window: None,
             // Until the first configure both sizes are the logical geometry;
             // a fractionally scaled output replaces the buffer size with the
             // frozen capture's pixel size in the configure handler.
@@ -1382,64 +1620,16 @@ fn render_live_overlays(state: &mut UiState, output_name: Option<u32>) -> usize 
             continue;
         }
 
-        // The base is a uniform colour, so it is never cached: a buffer that
-        // still holds this layout keeps it, and only the pixels the previous
-        // frame painted over it are restored (see `erase_stale`). At 4K the
-        // old cache cost a 33 MB read plus a 33 MB write per committed frame —
-        // 2.1 ms — to put back pixels this frame was about to paint anyway.
-        let base_key = (overlay.width, overlay.height, selection_local);
-        let rebuilt = buffer.base_key != Some(base_key);
-        if rebuilt {
-            draw_live_base(data, overlay.width, overlay.height, selection_local);
-            buffer.base_key = Some(base_key);
-            buffer.painted = Painted::default();
-        }
-        // With the debug view on, the preview is drawn *inside* the box too:
-        // that is the whole point — the box shows what the stitcher built at
-        // this scroll position, so a wrong placement is visible where it
-        // happened. The base is still laid down with the real hole, so any
-        // canvas pixel that was never captured keeps showing the live screen.
-        let preview_hole = if state.debug_canvas_view { None } else { selection_local };
-        let border_thickness = buffer_length(border_width, overlay.width, output.info.logical.width);
-        let footprint = preview_footprint(
-            state.long_preview.as_ref(),
-            output.info.logical,
-            overlay.width,
-            overlay.height,
-        );
-        let ring = border_local.map(|rect| (rect, border_thickness));
-        let next = Painted { preview: footprint, ring };
-        let erased = erase_stale(
-            data,
-            overlay.width,
-            overlay.height,
-            selection_local,
-            buffer.painted,
-            next,
-            state.long_preview.as_ref().is_none_or(|preview| preview.opaque),
-        );
-
-        draw_live_foreground(data, overlay.width, overlay.height, output.info.logical,
-            preview_hole, border_local, state.long_preview.as_ref(), border_width, border_color);
-        buffer.painted = next;
+        let damage = buffer.live_paint.draw(data, overlay.width, overlay.height, LiveScene {
+            output: output.info.logical,
+            hole: selection_local,
+            border: border_local,
+            preview: state.long_preview.as_ref(),
+            debug: state.debug_canvas_view,
+            border_width,
+            border_color,
+        });
         overlay.surface.attach(Some(&buffer.buffer), 0, 0);
-        // The damage is what was actually rewritten. A rebuilt base writes
-        // every pixel; otherwise the foreground was redrawn over the restored
-        // base, and whatever `erase_stale` put back is part of the damage too.
-        // Reporting the full buffer while rebuilding nothing is a lie the
-        // compositor is entitled to act on.
-        let full = LogicalRect { x: 0, y: 0, width: overlay.width, height: overlay.height };
-        let damage = if rebuilt {
-            full
-        } else {
-            let damage = foreground_damage(
-                state.long_preview.is_some(),
-                border_local,
-                border_thickness,
-                full,
-            );
-            erased.map_or(damage, |erased| union_rect(Some(damage), erased))
-        };
         overlay.surface.damage_buffer(damage.x, damage.y, damage.width, damage.height);
         overlay.surface.commit();
         crate::trace_log!("render: committed canvas output={} (buffer freed the previous one on niri side)", overlay.output_name);
@@ -1601,8 +1791,7 @@ fn discard_selection(state: &mut UiState) {
 /// the hole from scratch instead of trusting what its buffers hold.
 fn invalidate_overlay_base(overlay: &mut OverlaySurface) {
     for buffer in &mut overlay.buffers {
-        buffer.base_key = None;
-        buffer.painted = Painted::default();
+        buffer.live_paint = LivePaint::default();
     }
 }
 
@@ -1652,24 +1841,51 @@ fn digit_key_index(key: u32) -> Option<usize> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyAction {
     Cancel,
+    ToggleWindowMode,
+    ConfirmWindows(CaptureAction),
+    NavigateWindows(WindowNavigation),
     ToggleEdit,
     PromoteLong,
     ToggleCursorFrame,
-    /// Enter/Space: leave edit mode (confirming the adjusted rectangle) and
-    /// finish a running long capture.
-    ConfirmSelection,
+    ConfirmSelection(CaptureAction),
+    ConfirmScreens(CaptureAction),
     HintDirection(SearchDirection),
     ToggleDebugCanvas,
     CaptureOutputByIndex(usize),
-    /// `0`: the whole desktop, every output in one image.
     CaptureAllOutputs,
+    OpenScreenPicker,
     Ignore,
 }
 
 fn resolve_key_action(state: &UiState, key: u32) -> KeyAction {
-    if key == KEY_ESC {
+    let Some(key) = state.shortcuts.command_key(key) else {
+        return KeyAction::Ignore;
+    };
+    let confirmation = match key {
+        KEY_ENTER | KEY_KPENTER | KEY_SPACE => Some(CaptureAction::Save),
+        KEY_E => Some(CaptureAction::Edit),
+        KEY_P => Some(CaptureAction::Pin),
+        _ => None,
+    };
+    if state.input_locked() {
+        KeyAction::Ignore
+    } else if key == KEY_ESC {
         KeyAction::Cancel
-    } else if key == KEY_E {
+    } else if key == KEY_W && !state.long_mode {
+        KeyAction::ToggleWindowMode
+    } else if state.window_picker.is_some() || state.window_action == Some(WindowAction::Open) {
+        match (key, confirmation) {
+            (KEY_SPACE, _) => KeyAction::Ignore,
+            (_, Some(action)) if state.window_picker.is_some() => {
+                KeyAction::ConfirmWindows(action)
+            }
+            (KEY_LEFT, _) => KeyAction::NavigateWindows(WindowNavigation::Left),
+            (KEY_RIGHT, _) => KeyAction::NavigateWindows(WindowNavigation::Right),
+            (KEY_UP, _) => KeyAction::NavigateWindows(WindowNavigation::Up),
+            (KEY_DOWN, _) => KeyAction::NavigateWindows(WindowNavigation::Down),
+            _ => KeyAction::Ignore,
+        }
+    } else if key == KEY_C {
         if state.drag.current_rect().is_some() {
             KeyAction::ToggleEdit
         } else {
@@ -1679,10 +1895,27 @@ fn resolve_key_action(state: &UiState, key: u32) -> KeyAction {
         KeyAction::PromoteLong
     } else if key == KEY_H && !state.long_mode {
         KeyAction::ToggleCursorFrame
-    } else if (key == KEY_ENTER || key == KEY_SPACE)
-        && (state.editing || (state.long_mode && state.drag.is_finished()))
-    {
-        KeyAction::ConfirmSelection
+    } else if let Some(action) = confirmation {
+        let confirm_rect = match action {
+            CaptureAction::Save => {
+                key != KEY_KPENTER && (state.editing || (state.long_mode && state.drag.is_finished()))
+            }
+            // A finished box can precede the handover to long capture. The
+            // render scope is only set once that handover begins.
+            _ if state.long_mode => state.render_scope.is_some() && state.drag.is_finished(),
+            _ => state.pressed_screen_badge.is_none() && state.drag.current_rect().is_some(),
+        };
+        if state.screen_badges_visible()
+            && state.drag == DragState::Idle
+            && !state.selected_screens.is_empty()
+            && key != KEY_SPACE
+        {
+            KeyAction::ConfirmScreens(action)
+        } else if confirm_rect {
+            KeyAction::ConfirmSelection(action)
+        } else {
+            KeyAction::Ignore
+        }
     } else if key == KEY_R && state.long_mode && state.drag.is_finished() && !state.editing {
         KeyAction::ToggleDebugCanvas
     } else if state.long_mode && state.drag.is_finished() {
@@ -1696,6 +1929,8 @@ fn resolve_key_action(state: &UiState, key: u32) -> KeyAction {
     } else if !state.long_mode && state.drag == DragState::Idle {
         if key == KEY_ZERO {
             KeyAction::CaptureAllOutputs
+        } else if key == KEY_S {
+            KeyAction::OpenScreenPicker
         } else {
             digit_key_index(key).map_or(KeyAction::Ignore, KeyAction::CaptureOutputByIndex)
         }
@@ -1713,11 +1948,35 @@ enum OverlayInputMode {
 }
 
 fn apply_key_action(state: &mut UiState, action: KeyAction) -> Option<OverlayInputMode> {
+    if matches!(action, KeyAction::Cancel | KeyAction::ToggleWindowMode | KeyAction::ToggleEdit | KeyAction::PromoteLong) {
+        state.pressed_screen_badge = None;
+    }
     match action {
         KeyAction::Cancel => {
             state.editing = false;
             state.edit_drag = None;
             state.drag = DragState::Cancelled;
+            None
+        }
+        KeyAction::ToggleWindowMode => {
+            state.window_action = Some(if state.window_picker.is_some() {
+                WindowAction::ReturnToNormal
+            } else {
+                state.edit_drag = None;
+                if matches!(state.drag, DragState::Dragging { .. }) {
+                    discard_selection(state);
+                }
+                WindowAction::Open
+            });
+            None
+        }
+        KeyAction::ConfirmWindows(action) => {
+            state.window_action = Some(WindowAction::Confirm);
+            state.capture_action = Some(action);
+            None
+        }
+        KeyAction::NavigateWindows(direction) => {
+            state.window_navigation.push_back(direction);
             None
         }
         KeyAction::ToggleEdit => toggle_edit_mode(state),
@@ -1770,12 +2029,22 @@ fn apply_key_action(state: &mut UiState, action: KeyAction) -> Option<OverlayInp
             toggle_frozen_frame(state);
             None
         }
-        KeyAction::ConfirmSelection => {
+        KeyAction::ConfirmSelection(action) => {
+            let Some(rect) = state.drag.current_rect() else { return None };
+            state.drag = DragState::Finished(rect);
             state.editing = false;
             state.edit_drag = None;
-            if state.long_mode && state.drag.is_finished() {
+            if !state.long_mode {
+                state.capture_action = Some(action);
+            } else if state.render_scope.is_some() {
                 state.long_finish_requested = true;
+                state.capture_action = Some(action);
             }
+            None
+        }
+        KeyAction::ConfirmScreens(action) => {
+            let viewport = picked_screen_viewport(&state.selected_screens, state.output_infos());
+            state.confirm_screen_viewport(viewport, action);
             None
         }
         KeyAction::HintDirection(direction) => {
@@ -1785,20 +2054,28 @@ fn apply_key_action(state: &mut UiState, action: KeyAction) -> Option<OverlayInp
         KeyAction::CaptureOutputByIndex(index) => {
             if let Some(rect) = full_output_rect_by_index(&state.output_infos(), index) {
                 state.drag = DragState::Finished(rect);
+                state.capture_action = Some(CaptureAction::Save);
             }
             None
         }
+        KeyAction::OpenScreenPicker => {
+            state.screen_picker = true;
+            request_render(state, false);
+            None
+        }
         KeyAction::CaptureAllOutputs => {
-            if let Some(rect) = selection_drag_bounds(&state.output_infos()) {
-                state.drag = DragState::Finished(rect);
-            }
+            let viewport = picked_screen_viewport(
+                &state.outputs.iter().map(|output| output.info.global_name).collect(),
+                state.output_infos(),
+            );
+            state.confirm_screen_viewport(viewport, CaptureAction::Save);
             None
         }
         KeyAction::Ignore => None,
     }
 }
 
-/// Toggles selection-box edit mode (E key). Entering edit mode finalizes an
+/// Toggles selection-box edit mode (C key). Entering edit mode finalizes an
 /// in-progress drag into an adjustable rectangle; in long mode the overlay
 /// must grab (or release) pointer input, which also blocks wheel scroll.
 /// Returns the required overlay input mode in long mode, `None` otherwise.
@@ -1806,6 +2083,9 @@ fn toggle_edit_mode(state: &mut UiState) -> Option<OverlayInputMode> {
     if state.editing {
         state.editing = false;
         state.edit_drag = None;
+        if !state.long_mode && state.drag.is_finished() {
+            state.capture_action = Some(CaptureAction::Save);
+        }
         let mode = state.long_mode.then_some(OverlayInputMode::Passthrough);
         invalidate_overlay_bases(state);
         render_overlays(state);
@@ -1818,7 +2098,7 @@ fn toggle_edit_mode(state: &mut UiState) -> Option<OverlayInputMode> {
             state.drag.finish(x, y);
         }
         // Same rule as a release: a long-mode box that spans outputs is not a
-        // selection, so E discards it rather than opening an edit mode on a box
+        // selection, so C discards it rather than opening an edit mode on a box
         // that can never be captured.
         if discard_spanning_long_selection(state) {
             render_overlays(state);
@@ -1865,19 +2145,43 @@ fn settled_edit_rect(long_mode: bool, dragged: LogicalRect, origin: LogicalRect,
 }
 
 fn full_output_rect_by_index(output_infos: &[OutputInfo], index: usize) -> Option<LogicalRect> {
-    let mut ordered: Vec<&OutputInfo> = output_infos.iter().collect();
-    ordered.sort_by_key(|info| (info.logical.x, info.logical.y));
+    let mut ordered = output_infos.to_vec();
+    sort_numbered_outputs(&mut ordered);
     Some(ordered.get(index)?.logical)
+}
+
+fn sort_numbered_outputs(outputs: &mut [OutputInfo]) {
+    outputs.sort_by_key(|output| (output.logical.x, output.logical.y));
+}
+
+fn picked_screen_viewport(selected: &HashSet<u32>, mut outputs: Vec<OutputInfo>) -> Option<SelectedViewport> {
+    outputs.retain(|output| selected.contains(&output.global_name));
+    let rect = selection_drag_bounds(&outputs)?;
+    SelectedViewport::from_outputs(rect, &outputs).ok()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScreenBadge {
+    rect: LogicalRect,
+    number: usize,
+    selected: bool,
+}
+
+fn screen_badge_rect(output: LogicalRect) -> Option<LogicalRect> {
+    let size = badge::diameter(output).min(output.width).min(output.height);
+    (size > 0).then_some(LogicalRect {
+        x: output.x + (output.width - size) / 2,
+        y: output.y + (output.height - size) / 2,
+        width: size,
+        height: size,
+    })
 }
 
 fn toggle_frozen_frame(state: &mut UiState) {
     state.screenshot_cursor_hidden = !state.screenshot_cursor_hidden;
     for index in 0..state.overlays.len() {
-        // Only the overlay's buffers need invalidating: the frozen pixels are
-        // read from the stored capture on every draw, so switching frames is
-        // switching whether `frozen_pixel` applies the cursor patch. There is
-        // no second frame to rebuild, which is what used to make `H` cost a
-        // whole 8.3 MB rebuild per output.
+        // Only the overlay buffers need invalidating. The renderer samples
+        // the cursor variant directly, so H doesn't rebuild a frozen frame.
         let overlay = &mut state.overlays[index];
         for buffer in &mut overlay.buffers {
             buffer.initialized = false;
@@ -1896,6 +2200,9 @@ fn toggle_frozen_frame(state: &mut UiState) {
 /// clearable only when every output's canvas turns over in one pass, which
 /// per-output release timing never guarantees.
 fn render_scoped(state: &mut UiState, full: bool) -> (usize, usize) {
+    if state.window_picker.is_some() {
+        return (window::render_badges(state), state.overlays.len());
+    }
     match state.render_scope {
         Some(name) => (
             render_live_overlays(state, Some(name)),
@@ -1976,6 +2283,9 @@ fn bind_xdg_outputs(state: &mut UiState, qh: &QueueHandle<UiState>) {
 }
 
 fn render_overlays(state: &mut UiState) -> usize {
+    if state.window_picker.is_some() {
+        return window::render_badges(state);
+    }
     let mut committed = 0;
     let rect = ui_render_selection(state);
     let border_width = state.border_width;
@@ -1988,6 +2298,11 @@ fn render_overlays(state: &mut UiState) -> usize {
     // `screenshot_cursor_hidden` (the default, and what `H` toggles) means "do
     // not apply the patch".
     let with_cursor = !state.screenshot_cursor_hidden;
+    let mut numbered_outputs = Vec::new();
+    if state.screen_badges_visible() {
+        numbered_outputs = state.output_infos();
+        sort_numbered_outputs(&mut numbered_outputs);
+    }
     for overlay in &mut state.overlays {
         // Live overlays always use the same compositor, including edit/input
         // redraws; the frozen-image dirty-region path is normal-mode only.
@@ -2005,6 +2320,12 @@ fn render_overlays(state: &mut UiState) -> usize {
         };
         let data = unsafe { std::slice::from_raw_parts_mut(buffer.data, buffer.size) };
         let current_selected = rect.and_then(|selected| selected_buffer_rect(output.info, selected, overlay.width, overlay.height));
+        let screen_badge = numbered_outputs.iter().position(|o| o.global_name == overlay.output_name)
+            .and_then(|index| {
+                let rect = screen_badge_rect(output.info.logical)?;
+                let rect = selected_buffer_rect(output.info, rect, overlay.width, overlay.height)?;
+                Some(ScreenBadge { rect, number: index + 1, selected: state.selected_screens.contains(&overlay.output_name) })
+            });
         // The border is drawn in logical pixels; its dirty ring must be the
         // same ring measured in this overlay's buffer pixels.
         let border_buffer_width = buffer_length(border_width, overlay.width, output.info.logical.width);
@@ -2024,7 +2345,7 @@ fn render_overlays(state: &mut UiState) -> usize {
         let damage_outset = i32::from(
             overlay.width != output.info.logical.width || overlay.height != output.info.logical.height,
         );
-        let damage: Vec<LogicalRect> = if buffer.initialized {
+        let mut damage: Vec<LogicalRect> = if buffer.initialized {
             changed_selection_rects(
                 buffer.last_selected,
                 current_selected,
@@ -2046,8 +2367,15 @@ fn render_overlays(state: &mut UiState) -> usize {
         } else {
             vec![LogicalRect { x: 0, y: 0, width: overlay.width, height: overlay.height }]
         };
-        if damage.is_empty() {
-            continue;
+        // Rebuild the badge's backing pixels before blending it again. Include
+        // both footprints if a reused buffer has a different badge position.
+        let repaint_badge = !buffer.initialized || screen_badge != buffer.screen_badge
+            || screen_badge.is_some_and(|badge| damage.iter().any(|band| band.intersection(badge.rect).is_some()));
+        if repaint_badge && buffer.initialized {
+            damage.extend(buffer.screen_badge.map(|badge| badge.rect));
+            if screen_badge.map(|badge| badge.rect) != buffer.screen_badge.map(|badge| badge.rect) {
+                damage.extend(screen_badge.map(|badge| badge.rect));
+            }
         }
         if buffer.initialized {
             for band in &damage {
@@ -2057,12 +2385,28 @@ fn render_overlays(state: &mut UiState) -> usize {
             draw_overlay(data, render_cache, output.info, frozen, with_cursor, rect, border_width, border);
             buffer.initialized = true;
         }
+        if repaint_badge {
+            if let Some(badge) = screen_badge {
+                badge::draw(data, overlay.width as usize * 4, badge.rect, badge::Label::Screen(badge.number), badge.selected);
+            }
+        }
+        buffer.screen_badge = screen_badge;
+        if overlay.screen_badge != screen_badge {
+            // Wayland damage is relative to the visible surface, not the
+            // previous contents of the buffer being attached now.
+            damage.extend(overlay.screen_badge.map(|badge| badge.rect));
+            damage.extend(screen_badge.map(|badge| badge.rect));
+        }
+        if damage.is_empty() {
+            continue;
+        }
         buffer.last_selected = current_selected;
         overlay.surface.attach(Some(&buffer.buffer), 0, 0);
         for band in &damage {
             overlay.surface.damage_buffer(band.x, band.y, band.width, band.height);
         }
         overlay.surface.commit();
+        overlay.screen_badge = screen_badge;
         buffer.available = false;
         committed += 1;
     }
@@ -2071,42 +2415,66 @@ fn render_overlays(state: &mut UiState) -> usize {
 
 /// Builds the session's frozen frames from a with-cursor / without-cursor pair.
 ///
-/// One capture of each output is kept whole — the **without-cursor** one, which
-/// is what the overlay shows until `H` — and the with-cursor capture is reduced
-/// to the pixels where the two differ. The pair is taken microseconds apart, so
-/// the difference is the cursor overlay plus whatever blinked in between; both
-/// are reproduced exactly.
+/// Keep the **without-cursor** frame, which the overlay shows until `H`. The
+/// with-cursor frame is kept as a sparse patch when practical. Either way, any
+/// pixels that changed between the two captures are reproduced exactly.
 ///
-/// A missing without-cursor capture falls back to keeping the with-cursor one
-/// whole, which is worse for memory and identical on screen. A pair that does
-/// not share a geometry does the same, per output: a wrong picture is a much
-/// worse failure than a duplicated one.
-fn frozen_outputs_from_captures(
-    captures: &[CapturedOutput],
-    without_cursor: &[CapturedOutput],
+/// Without a matching output ID, keep the with-cursor frame for that output.
+/// If the geometry differs, keep the without-cursor frame and omit the patch.
+fn frozen_outputs_from_captures<'a>(
+    captures: Vec<(u32, Cow<'a, Image>)>,
+    mut without_cursor: Vec<(u32, Cow<'a, Image>)>,
 ) -> Result<Vec<FrozenOutput>, Box<dyn Error>> {
     let mut frozen_outputs = Vec::with_capacity(captures.len());
-    for capture in captures {
-        let base = without_cursor
+    let mut captures = captures.into_iter();
+    while let Some((name, cursor)) = captures.next() {
+        let base_index = without_cursor
             .iter()
-            .find(|other| other.output_name == capture.output_name);
-        let (base_image, cursor_image) = match base {
-            Some(base) => (&base.image, &capture.image),
-            None => (&capture.image, &capture.image),
+            .position(|(output_name, _)| *output_name == name);
+        let frozen = if let Some(index) = base_index {
+            // Preserve first-match pairing if a caller repeats an output ID.
+            let base = if captures.as_slice().iter().any(|(output_name, _)| *output_name == name) {
+                Cow::Borrowed(without_cursor[index].1.as_ref())
+            } else {
+                without_cursor.remove(index).1
+            };
+            frozen_output_from_image(name, base, Some(cursor))?
+        } else {
+            frozen_output_from_image(name, cursor, None)?
         };
-        let frozen_base = frozen_output_from_image(capture.output_name, base_image)?;
-        let cursor_frame = frozen_output_from_image(capture.output_name, cursor_image)?;
-        let cursor_delta = CursorDelta::between(&frozen_base, &cursor_frame);
-        frozen_outputs.push(FrozenOutput {
-            cursor_delta,
-            ..frozen_base
-        });
+        frozen_outputs.push(frozen);
     }
     Ok(frozen_outputs)
 }
 
 /// One capture, as the frozen frame the overlay draws from.
-fn frozen_output_from_image(output_name: u32, image: &Image) -> Result<FrozenOutput, Box<dyn Error>> {
+fn frozen_output_from_image(
+    output_name: u32,
+    image: Cow<'_, Image>,
+    cursor: Option<Cow<'_, Image>>,
+) -> Result<FrozenOutput, Box<dyn Error>> {
+    let (width, height, stride) = validate_frozen_image(output_name, &image)?;
+    let cursor_delta = if let Some(cursor) = cursor {
+        validate_frozen_image(output_name, &cursor)?;
+        CursorDelta::between(&image, cursor)
+    } else {
+        CursorDelta::EMPTY
+    };
+    Ok(FrozenOutput {
+        info: OutputInfo {
+            global_name: output_name,
+            logical: LogicalRect { x: 0, y: 0, width, height },
+            scale: 1,
+        },
+        width,
+        height,
+        stride,
+        data: image.into_owned().data,
+        cursor_delta,
+    })
+}
+
+fn validate_frozen_image(output_name: u32, image: &Image) -> Result<(i32, i32, i32), Box<dyn Error>> {
     if !matches!(image.format, Format::Xrgb8888 | Format::Argb8888) {
         return Err(format!("unsupported frozen output format for output {output_name}: {:?}", image.format).into());
     }
@@ -2124,18 +2492,7 @@ fn frozen_output_from_image(output_name: u32, image: &Image) -> Result<FrozenOut
     let width = i32::try_from(image.width)?;
     let height = i32::try_from(image.height)?;
     let stride = i32::try_from(image.stride)?;
-    Ok(FrozenOutput {
-        info: OutputInfo {
-            global_name: output_name,
-            logical: LogicalRect { x: 0, y: 0, width, height },
-            scale: 1,
-        },
-        width,
-        height,
-        stride,
-        data: image.data.clone(),
-        cursor_delta: CursorDelta::EMPTY,
-    })
+    Ok((width, height, stride))
 }
 
 #[allow(dead_code)]
@@ -2149,18 +2506,37 @@ fn validate_frozen_outputs(outputs: &[OutputRuntime], frozen_outputs: &[FrozenOu
 }
 
 impl FrozenOutput {
-    /// This frame as an `Image`, optionally with the cursor patch applied.
-    ///
-    /// Allocates one frame, which is what the final composite needs anyway.
+    /// This frame as an `Image`, with the requested cursor visibility.
     fn to_image(&self, with_cursor: bool) -> Image {
-        let bytes = usize::try_from(self.stride.max(0))
-            .unwrap_or(0)
-            .saturating_mul(usize::try_from(self.height.max(0)).unwrap_or(0));
-        let mut data = vec![0u8; bytes];
-        let keep = bytes.min(self.data.len());
-        data[..keep].copy_from_slice(&self.data[..keep]);
-        if with_cursor && !self.cursor_delta.is_empty() {
-            for (y, pixels) in &self.cursor_delta.rows {
+        let data = match (&self.cursor_delta, with_cursor) {
+            (CursorDelta::Dense(data), true) => data.clone(),
+            _ => {
+                let keep = self.byte_len().min(self.data.len());
+                self.data[..keep].to_vec()
+            }
+        };
+        self.image_from_data(data, with_cursor)
+    }
+
+    fn into_capture(mut self, with_cursor: bool) -> CapturedOutput {
+        let data = match (&mut self.cursor_delta, with_cursor) {
+            (CursorDelta::Dense(data), true) => std::mem::take(data),
+            _ => std::mem::take(&mut self.data),
+        };
+        CapturedOutput {
+            output_name: self.info.global_name,
+            image: self.image_from_data(data, with_cursor),
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        (self.stride.max(0) as usize).saturating_mul(self.height.max(0) as usize)
+    }
+
+    fn image_from_data(&self, mut data: Vec<u8>, with_cursor: bool) -> Image {
+        data.resize(self.byte_len(), 0);
+        if let (CursorDelta::Sparse(rows), true) = (&self.cursor_delta, with_cursor) {
+            for (y, pixels) in rows {
                 let row_start = *y as usize * self.stride as usize;
                 for (x, pixel) in pixels {
                     let offset = row_start + *x as usize * 4;
@@ -2187,12 +2563,8 @@ fn frozen_from(captures: &[FrozenOutput], output_name: u32) -> Option<&FrozenOut
         .find(|frozen| frozen.info.global_name == output_name)
 }
 
-/// One pixel of the frozen frame, as the overlay should show it.
-///
-/// `with_cursor` selects between the two captures the session was started with:
-/// the stored frame is the without-cursor one, and the with-cursor capture is
-/// its `cursor_delta`. Applying the patch here rather than storing a second
-/// frame is what makes `H` free and the second capture almost free in memory.
+/// Sample one frozen pixel using the same mapping and row reader as redraw.
+#[cfg(test)]
 fn frozen_pixel(
     frozen: &FrozenOutput,
     overlay_width: i32,
@@ -2201,45 +2573,16 @@ fn frozen_pixel(
     local_y: i32,
     with_cursor: bool,
 ) -> [u8; 4] {
-    let pixel = frozen_base_pixel(frozen, overlay_width, overlay_height, local_x, local_y);
-    if !with_cursor || frozen.cursor_delta.is_empty() {
-        return pixel;
-    }
-    // The patch is indexed in capture pixels, so it has to be sampled the same
-    // way the base frame was — through the same buffer-to-capture map.
-    let source_x = ((local_x as i64 * frozen.width as i64) / overlay_width.max(1) as i64) as i32;
-    let source_y = ((local_y as i64 * frozen.height as i64) / overlay_height.max(1) as i64) as i32;
-    let Some(rows) = frozen.cursor_delta.row(source_y.max(0) as u32) else {
-        return pixel;
+    let x = sample_index(local_x, overlay_width, frozen.width);
+    let y = sample_index(local_y, overlay_height, frozen.height);
+    let stride = frozen.stride as usize;
+    let row = y * stride..(y + 1) * stride;
+    let cursor = if with_cursor {
+        frozen.cursor_delta.row(y, row.clone())
+    } else {
+        CursorRow::Unchanged
     };
-    match rows.binary_search_by_key(&(source_x.max(0) as u32), |(x, _)| *x) {
-        Ok(index) => rows[index].1,
-        Err(_) => pixel,
-    }
-}
-
-fn frozen_base_pixel(frozen: &FrozenOutput, overlay_width: i32, overlay_height: i32, local_x: i32, local_y: i32) -> [u8; 4] {
-    if frozen.width <= 0 || frozen.height <= 0 || frozen.stride <= 0 || overlay_width <= 0 || overlay_height <= 0 {
-        return [0, 0, 0, 255];
-    }
-
-    // The overlay buffer is sized to the frozen capture, so this is an identity
-    // whenever the output's scale could be honoured (fractional or integer);
-    // it only resamples on the fallback path, where the buffer is logical.
-    let source_x = ((local_x as i64 * frozen.width as i64) / overlay_width as i64) as i32;
-    let source_y = ((local_y as i64 * frozen.height as i64) / overlay_height as i64) as i32;
-    let source_x = source_x.clamp(0, frozen.width - 1);
-    let source_y = source_y.clamp(0, frozen.height - 1);
-    let Ok(offset) = usize::try_from(source_y)
-        .and_then(|y| usize::try_from(frozen.stride).map(|stride| y * stride))
-        .and_then(|row| usize::try_from(source_x).map(|x| row + x * 4))
-    else {
-        return [0, 0, 0, 255];
-    };
-    let Some(pixel) = frozen.data.get(offset..offset + 4) else {
-        return [0, 0, 0, 255];
-    };
-    [pixel[0], pixel[1], pixel[2], 255]
+    cursor.pixel(frozen.data.get(row), x * 4)
 }
 
 fn build_overlay_render_cache(width: i32, height: i32) -> OverlayRenderCache {
@@ -2277,9 +2620,8 @@ fn draw_overlay(data: &mut [u8], cache: &OverlayRenderCache, output: OutputInfo,
 /// 64-bit divisions, two `clamp`s and a bounds-checked slice per *pixel*, all of
 /// which are the same value for a whole row or column.
 ///
-/// The cursor patch is looked up once per row rather than binary-searched per
-/// pixel. It touches 1 440–2 706 pixels of 2 073 600 in practice, so almost every
-/// row has no patch at all and skips that work entirely.
+/// Look up the cursor variant once per row. On a static desktop most rows
+/// have no patch and need no per-pixel search.
 fn draw_overlay_region(data: &mut [u8], cache: &OverlayRenderCache, output: OutputInfo, frozen: &FrozenOutput, with_cursor: bool, selected: Option<LogicalRect>, dirty: LogicalRect, border_width: i32, border: [u8; 4]) {
     if cache.width <= 0 || cache.height <= 0 {
         return;
@@ -2322,13 +2664,12 @@ fn draw_overlay_region(data: &mut [u8], cache: &OverlayRenderCache, output: Outp
         let row_start = source_row * source_stride;
         // The whole capture row, when it exists. `None` means the stored frame
         // is too short — read as black rather than panicking, as before.
-        let source_row_bytes = frozen.data.get(row_start..row_start + source_stride);
-        // The cursor patch for this row, sorted by x. `None` on almost every
-        // row, which is what keeps the common path free of the search.
-        let patch = if with_cursor && !frozen.cursor_delta.is_empty() {
-            frozen.cursor_delta.row(source_row as u32)
+        let row_bytes = row_start..row_start + source_stride;
+        let source_row_bytes = frozen.data.get(row_bytes.clone());
+        let cursor = if with_cursor {
+            frozen.cursor_delta.row(source_row, row_bytes)
         } else {
-            None
+            CursorRow::Unchanged
         };
         let dst_row = local_y as usize * width;
         for local_x in dirty.x..dirty.right() {
@@ -2344,13 +2685,7 @@ fn draw_overlay_region(data: &mut [u8], cache: &OverlayRenderCache, output: Outp
             if offset + 4 > data.len() {
                 return;
             }
-            let pixel = match (source_row_bytes, patch) {
-                (Some(row), None) => match row.get(source_column..source_column + 4) {
-                    Some(pixel) => [pixel[0], pixel[1], pixel[2], 255],
-                    None => [0, 0, 0, 255],
-                },
-                _ => frozen_pixel(frozen, cache.width, cache.height, local_x, local_y, with_cursor),
-            };
+            let pixel = cursor.pixel(source_row_bytes, source_column);
             match classifier.classify(global_x, global_y) {
                 OVERLAY_SELECTED_TRANSPARENT_BGRA => {
                     data[offset..offset + 4].copy_from_slice(&pixel);
@@ -2369,8 +2704,7 @@ fn draw_overlay_region(data: &mut [u8], cache: &OverlayRenderCache, output: Outp
 
 /// Capture index that buffer index `local` samples along one axis.
 ///
-/// The same expression `frozen_base_pixel` uses, in the form that can be hoisted
-/// out of a pixel loop: one division, one clamp, no `Option` chain.
+/// One division and one clamp; the row mapping is hoisted out of the pixel loop.
 fn sample_index(local: i32, buffer_extent: i32, capture_extent: i32) -> usize {
     if buffer_extent <= 0 || capture_extent <= 0 {
         return 0;
@@ -2438,8 +2772,12 @@ fn overlay_pixel(global_x: i32, global_y: i32, selected: Option<LogicalRect>, bo
 /// not at the logical origin or have a scale factor.
 fn selected_buffer_rect(output: OutputInfo, selected: LogicalRect, buffer_width: i32, buffer_height: i32) -> Option<LogicalRect> {
     let local = selected_local_intersection(output.logical, selected)?;
-    let map_x = |x: i32| (i64::from(x) * i64::from(buffer_width) / i64::from(output.logical.width.max(1))) as i32;
-    let map_y = |y: i32| (i64::from(y) * i64::from(buffer_height) / i64::from(output.logical.height.max(1))) as i32;
+    local_buffer_rect(output.logical, local, buffer_width, buffer_height)
+}
+
+fn local_buffer_rect(output: LogicalRect, local: LogicalRect, buffer_width: i32, buffer_height: i32) -> Option<LogicalRect> {
+    let map_x = |x: i32| (i64::from(x) * i64::from(buffer_width) / i64::from(output.width.max(1))) as i32;
+    let map_y = |y: i32| (i64::from(y) * i64::from(buffer_height) / i64::from(output.height.max(1))) as i32;
     LogicalRect {
         x: map_x(local.x),
         y: map_y(local.y),
@@ -2549,6 +2887,73 @@ fn erase_ring(
         let offset = py as usize * stride + px as usize * 4;
         data[offset..offset + 4].copy_from_slice(&colour);
     });
+}
+
+/// State belongs to one backing buffer. A matching base stays in place, so a
+/// new preview only has to restore stale pixels and repaint the foreground.
+#[derive(Default)]
+pub(crate) struct LivePaint {
+    base_key: Option<(i32, i32, Option<LogicalRect>)>,
+    painted: Painted,
+}
+
+struct LiveScene<'a> {
+    output: LogicalRect,
+    hole: Option<LogicalRect>,
+    border: Option<LogicalRect>,
+    preview: Option<&'a LongPreviewSnapshot>,
+    debug: bool,
+    border_width: i32,
+    border_color: [u8; 4],
+}
+
+impl LivePaint {
+    /// Paint the same buffers in a live session and in an offline replay.
+    /// Everything after this step (attach, damage, commit) needs Wayland.
+    fn draw(&mut self, data: &mut [u8], width: i32, height: i32, scene: LiveScene<'_>) -> LogicalRect {
+        let LiveScene { output, hole, border, preview, debug, border_width, border_color } = scene;
+        let base_key = (width, height, hole);
+        let rebuilt = self.base_key != Some(base_key);
+        if rebuilt {
+            draw_live_base(data, width, height, hole);
+            self.base_key = Some(base_key);
+            self.painted = Painted::default();
+        }
+        let thickness = buffer_length(border_width, width, output.width);
+        let next = Painted {
+            preview: preview_footprint(preview, output, width, height),
+            ring: border.map(|rect| (rect, thickness)),
+        };
+        let erased = erase_stale(data, width, height, hole, self.painted, next,
+            preview.is_none_or(|snapshot| snapshot.opaque));
+        // Debug draws inside the box too. Uncaptured gaps still show the real screen.
+        let preview_hole = if debug { None } else { hole };
+        draw_live_foreground(data, width, height, output, preview_hole, border, preview,
+            border_width, border_color);
+        self.painted = next;
+
+        let full = LogicalRect { x: 0, y: 0, width, height };
+        if rebuilt {
+            return full;
+        }
+        let damage = foreground_damage(preview.is_some(), border, thickness, full);
+        erased.map_or(damage, |erased| union_rect(Some(damage), erased))
+    }
+
+    /// The replay uses a 1:1 output and a settled, inset capture rectangle.
+    pub(crate) fn replay(&mut self, data: &mut [u8], output: LogicalRect, preview: &LongPreviewSnapshot, warning: bool) {
+        let selection = outset_rect(preview.viewport_rect, 1).intersection(output);
+        let damage = self.draw(data, output.width, output.height, LiveScene {
+            output,
+            hole: selection,
+            border: selection,
+            preview: Some(preview),
+            debug: false,
+            border_width: crate::config::DEFAULT_BORDER_WIDTH,
+            border_color: selection_border_color(false, warning),
+        });
+        std::hint::black_box((data, damage));
+    }
 }
 
 /// What the last commit painted over the base, in buffer pixels.
@@ -2787,30 +3192,58 @@ fn draw_preview_on_overlay(
         preview,
         output_logical,
         selection_local,
-        // 0 = decide from the footprint once it is known.
+        // 0 = decide once the visible area is known.
         0,
     );
 }
 
-/// Helpers a preview draw may use.
-///
-/// The draw is a pure write into the overlay buffer from a read-only snapshot:
-/// each destination row is independent, so splitting rows cannot change a
-/// pixel. Four is enough to take a 4K draw out of the single-core boost range;
-/// more would only spread the same memory traffic over more cores.
-fn preview_worker_count(overlay_w: i32, overlay_h: i32) -> usize {
-    const PREVIEW_MIN_PIXELS_PER_THREAD: u64 = 500_000;
-    let pixels = u64::from(overlay_w.max(0) as u32) * u64::from(overlay_h.max(0) as u32);
-    if pixels < PREVIEW_MIN_PIXELS_PER_THREAD {
-        return 1;
-    }
-    std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1)
-        .min(4)
+const PREVIEW_MIN_PIXELS_PER_THREAD: u64 = 500_000;
+
+/// Visible pixels per row, above, inside, and below the clipped hole.
+fn preview_row_bands(
+    footprint: LogicalRect,
+    hole: Option<LogicalRect>,
+) -> [(std::ops::Range<i32>, u64); 3] {
+    let width = footprint.width as u64;
+    let (hole_top, hole_bottom, hidden_width) = hole.map_or((footprint.y, footprint.y, 0), |hole| {
+        (hole.y, hole.bottom(), hole.width as u64)
+    });
+    [
+        (footprint.y..hole_top, width),
+        (hole_top..hole_bottom, width - hidden_width),
+        (hole_bottom..footprint.bottom(), width),
+    ]
 }
 
-/// [`draw_preview_on_overlay`] with an explicit helper count, so a test can
+/// Cut at visible-pixel quotas rounded to whole rows. A fully hidden band
+/// cannot end a chunk, and adjacent quotas landing on the same row share it.
+fn preview_row_chunks(
+    bands: &[(std::ops::Range<i32>, u64); 3],
+    pixels: u64,
+    threads: usize,
+) -> impl Iterator<Item = std::ops::Range<i32>> + '_ {
+    let mut start = bands
+        .iter()
+        .find(|(rows, width)| !rows.is_empty() && *width > 0)
+        .map_or(0, |(rows, _)| rows.start);
+    let pixels_per_thread = pixels.div_ceil(threads as u64);
+    (1..=threads).filter_map(move |chunk| {
+        let mut target = (pixels_per_thread * chunk as u64).min(pixels);
+        let end = bands.iter().find_map(|(rows, width)| {
+            let work = rows.len() as u64 * *width;
+            if work > 0 && target <= work {
+                return Some(rows.start + target.div_ceil(*width) as i32);
+            }
+            target -= work;
+            None
+        })?;
+        let chunk = start..end;
+        start = end;
+        (!chunk.is_empty()).then_some(chunk)
+    })
+}
+
+/// [`draw_preview_on_overlay`] with an explicit thread count, so a test can
 /// compare the split draw against the serial one pixel for pixel.
 fn draw_preview_on_overlay_with_threads(
     data: &mut [u8],
@@ -2827,10 +3260,38 @@ fn draw_preview_on_overlay_with_threads(
     let Some(footprint) = map.footprint(overlay_w, overlay_h) else {
         return;
     };
+    let hole = selection_local.and_then(|hole| {
+        let x = hole.x.max(footprint.x);
+        let y = hole.y.max(footprint.y);
+        let right = hole.x.saturating_add(hole.width).min(footprint.right());
+        let bottom = hole.y.saturating_add(hole.height).min(footprint.bottom());
+        (right > x && bottom > y).then(|| LogicalRect {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        })
+    });
+    let visible_pixels = footprint.area() as u64 - hole.map_or(0, |hole| hole.area() as u64);
+    if visible_pixels == 0 {
+        return;
+    }
+    let bands = preview_row_bands(footprint, hole);
+    let visible_rows = bands
+        .iter()
+        .filter(|(_, width)| *width > 0)
+        .map(|(rows, _)| rows.len())
+        .sum::<usize>();
+    let threads = if visible_rows < 32 {
+        1
+    } else if threads == 0 {
+        helper_threads(visible_pixels, PREVIEW_MIN_PIXELS_PER_THREAD)
+    } else {
+        threads
+    }
+    .min(visible_rows);
+
     let buf_stride = overlay_w as usize * 4;
-    let hole = selection_local.unwrap_or(LogicalRect { x: 0, y: 0, width: 0, height: 0 });
-    let img_data = &preview.image.data;
-    let img_stride = preview.image.stride as usize;
 
     // Buffer-major: every buffer pixel of the dimmed area picks the stitched
     // pixel it covers. Iterating the stitched image instead would leave gaps
@@ -2855,60 +3316,34 @@ fn draw_preview_on_overlay_with_threads(
             })
             .collect()
     };
-    let hole_x0 = hole.x.clamp(0, overlay_w);
-    let hole_x1 = hole.x.saturating_add(hole.width).clamp(0, overlay_w);
-    let hole_hides_row = hole_x0 == 0 && hole_x1 >= overlay_w;
-    let hole_y1 = hole.y.saturating_add(hole.height);
-    let cols = footprint.x..footprint.right();
-    let rows = footprint.y..footprint.bottom();
-    // A hole that covers the whole footprint leaves nothing for the preview to
-    // paint: skip before deciding threads, so a full-width box does not pay a
-    // fan-out for a draw that writes no pixel.
-    if hole_hides_row && hole.y <= rows.start && hole_y1 >= rows.end {
-        return;
-    }
-    let threads = if threads == 0 {
-        preview_worker_count(footprint.width, footprint.height)
-    } else {
-        threads
-    }
-    .max(1)
-    .min(rows.len().max(1));
-    if threads <= 1 || rows.len() < 32 {
+    let draw = |data: &mut [u8], row_base, rows| {
         draw_preview_rows(
-            data, 0, buf_stride, &map, preview, img_data, img_stride, cols.clone(), hole,
-            hole_x0, hole_x1, hole_hides_row, hole_y1, one_to_one, &columns, rows,
+            data, row_base, buf_stride, &map, preview, footprint, hole, one_to_one, &columns, rows,
         );
+    };
+    let mut chunks = preview_row_chunks(&bands, visible_pixels, threads).peekable();
+    let Some(first) = chunks.next() else {
+        return;
+    };
+    if chunks.peek().is_none() {
+        draw(data, 0, first);
         return;
     }
-    let rows_per_thread = rows.len().div_ceil(threads) as i32;
-    // The split starts at the first row the draw may touch: rows above the
-    // footprint belong to the base and must not be handed to a helper.
-    let Some(mut rest) = data.get_mut(rows.start as usize * buf_stride..) else {
+    let Some((caller, mut rest)) = data
+        .get_mut(first.start as usize * buf_stride..)
+        .and_then(|data| data.split_at_mut_checked(first.len() * buf_stride))
+    else {
         return;
     };
     std::thread::scope(|scope| {
-        let mut first = rows.start;
-        while first < rows.end {
-            let last = (first + rows_per_thread).min(rows.end);
-            let bytes = (last - first) as usize * buf_stride;
-            if bytes > rest.len() {
+        for rows in chunks {
+            let Some((chunk, remainder)) = rest.split_at_mut_checked(rows.len() * buf_stride) else {
                 break;
-            }
-            let (chunk, remainder) = rest.split_at_mut(bytes);
+            };
             rest = remainder;
-            let range = first..last;
-            let map = &map;
-            let columns = &columns;
-            let cols = cols.clone();
-            scope.spawn(move || {
-                draw_preview_rows(
-                    chunk, first, buf_stride, map, preview, img_data, img_stride, cols, hole,
-                    hole_x0, hole_x1, hole_hides_row, hole_y1, one_to_one, columns, range,
-                );
-            });
-            first = last;
+            scope.spawn(move || draw(chunk, rows.start, rows));
         }
+        draw(caller, first.start, first);
     });
 }
 
@@ -2920,39 +3355,34 @@ fn draw_preview_rows(
     buf_stride: usize,
     map: &PreviewMap,
     preview: &LongPreviewSnapshot,
-    img_data: &[u8],
-    img_stride: usize,
-    cols: std::ops::Range<i32>,
-    hole: LogicalRect,
-    hole_x0: i32,
-    hole_x1: i32,
-    hole_hides_row: bool,
-    hole_y1: i32,
+    footprint: LogicalRect,
+    hole: Option<LogicalRect>,
     one_to_one: bool,
     columns: &[Option<usize>],
     rows: std::ops::Range<i32>,
 ) {
+    let img_data = &preview.image.data;
+    let img_stride = preview.image.stride as usize;
+    let x0 = footprint.x;
+    let x1 = footprint.right();
     for by in rows {
+        // The visible runs of this row: the whole footprint, or the two sides
+        // of the clipped hole when the hole touches it.
+        let segments = match hole {
+            Some(hole) if by >= hole.y && by < hole.bottom() => {
+                if hole.width == footprint.width {
+                    continue;
+                }
+                [(x0, hole.x), (hole.right(), x1)]
+            }
+            _ => [(x0, x1), (x0, x0)],
+        };
         let sy = map.canvas_y(by);
         if sy < 0 || sy >= map.image_h {
             continue;
         }
-        let in_hole_row = by >= hole.y && by < hole_y1;
-        if in_hole_row && hole_hides_row {
-            continue;
-        }
         let src_row = sy as usize * img_stride;
         let dst_row = (by - row_base) as usize * buf_stride;
-        // The visible runs of this row: the whole footprint, or the two sides
-        // of the hole when the hole touches it.
-        let segments: [(i32, i32); 2] = if in_hole_row {
-            [
-                (cols.start, hole_x0.clamp(cols.start, cols.end)),
-                (hole_x1.clamp(cols.start, cols.end), cols.end),
-            ]
-        } else {
-            [(cols.start, cols.end), (cols.start, cols.start)]
-        };
         for (x0, x1) in segments {
             if x1 <= x0 {
                 continue;
@@ -3128,13 +3558,7 @@ fn rect_union(a: LogicalRect, b: LogicalRect) -> LogicalRect {
 }
 
 
-/// The output's pixel size from its mode, when the mode describes the same
-/// shape as the logical size.
-///
-/// A rotated output reports the *unrotated* mode (1920x1080 for a 1080x1920
-/// logical size), so the mode is not the buffer's shape there — using it would
-/// squash the overlay through the viewport. The logical size wins in that case,
-/// which costs sharpness but keeps the geometry right.
+/// The transformed mode's pixel size, when its shape matches the logical size.
 fn mode_pixels_for(mode: Option<(i32, i32)>, logical: (i32, i32)) -> Option<(i32, i32)> {
     let (mode_width, mode_height) = mode?;
     let (logical_width, logical_height) = logical;
@@ -3144,7 +3568,7 @@ fn mode_pixels_for(mode: Option<(i32, i32)>, logical: (i32, i32)) -> Option<(i32
     let lhs = i64::from(mode_width) * i64::from(logical_height);
     let rhs = i64::from(mode_height) * i64::from(logical_width);
     // 1% tolerance: xdg_output rounds the logical size, so the cross products
-    // of a genuinely unrotated output are equal only up to that rounding.
+    // of matching sizes are equal only up to that rounding.
     if (lhs - rhs).abs() * 100 > lhs.max(rhs) {
         return None;
     }
@@ -3158,8 +3582,7 @@ fn mode_pixels_for(mode: Option<(i32, i32)>, logical: (i32, i32)) -> Option<(i32
 /// - the frozen image that is about to be displayed (we must not resample our
 ///   own screenshot before the compositor shows it);
 /// - when there is no frozen image yet — a `--long` session starts live — the
-///   output's current mode, which is the grid the compositor scans out and the
-///   density the live capture will arrive at;
+///   output's current mode in display axes, at the density of the live capture;
 /// - the output's density from `wp_fractional_scale_v1`, when the compositor
 ///   advertises it (180 = 1.5), otherwise the compositor upscales the overlay.
 ///
@@ -3221,7 +3644,7 @@ fn refresh_overlay_surface(state: &mut UiState, output_name: u32, qh: &QueueHand
         return;
     };
     let output_pixels = mode_pixels_for(
-        output.mode_pixels,
+        output.size.display_mode(),
         (output.info.logical.width, output.info.logical.height),
     );
     let frozen = frozen_from(&state.frozen_outputs, output_name);
@@ -3256,6 +3679,11 @@ fn refresh_overlay_surface(state: &mut UiState, output_name: u32, qh: &QueueHand
         preferred_scale,
         viewporter.is_some(),
     );
+    if window::uses_compact(state) {
+        let overlay = &mut state.overlays[index];
+        window::configure_compact(overlay, qh, (buffer_width, buffer_height));
+        return;
+    }
     let resized = (buffer_width, buffer_height)
         != (state.overlays[index].width, state.overlays[index].height)
         || state.overlays[index].buffers.len() != OVERLAY_BUFFER_COUNT;
@@ -3268,6 +3696,8 @@ fn refresh_overlay_surface(state: &mut UiState, output_name: u32, qh: &QueueHand
                 let overlay = &mut state.overlays[index];
                 overlay.buffers = buffers;
                 overlay.render_cache = None;
+                overlay.screen_badge = None;
+                overlay.window_frame = None;
                 overlay.width = buffer_width;
                 overlay.height = buffer_height;
                 crate::trace_log!(
@@ -3320,12 +3750,13 @@ fn refresh_overlay_surface(state: &mut UiState, output_name: u32, qh: &QueueHand
         }
         _ => {
             if let Some(viewport) = state.overlays[index].viewport.as_ref() {
-                viewport.set_destination(0, 0);
+                viewport.set_destination(-1, -1);
                 destination_set = true;
             }
         }
     }
     if destination_set {
+        state.overlays[index].window_frame = None;
         state.overlays[index].surface.commit();
     }
 }
@@ -3378,7 +3809,7 @@ fn create_overlay_buffer(
     let pool_size = i32::try_from(size).map_err(|_| "shm buffer exceeds 2 GiB")?;
     let pool = shm.create_pool(fd.as_fd(), pool_size, qh, ());
     let buffer = pool.create_buffer(0, width, height, stride, Format::Argb8888, qh, id);
-    Ok(OverlayBuffer { size, data: data.cast(), _fd: fd, pool, buffer, available: true, initialized: false, last_selected: None, live_seq: 0, base_key: None, painted: Painted::default() })
+    Ok(OverlayBuffer { size, data: data.cast(), _fd: fd, pool, buffer, available: true, initialized: false, last_selected: None, screen_badge: None, window_footprint: Vec::new(), live_seq: 0, live_paint: LivePaint::default() })
 }
 
 impl Dispatch<WlRegistry, ()> for UiState {
@@ -3395,6 +3826,7 @@ impl Dispatch<WlRegistry, ()> for UiState {
         };
         match interface.as_str() {
             "wl_compositor" => state.compositor = Some(registry.bind::<WlCompositor, _, _>(name, version.min(5), qh, ())),
+            "wl_subcompositor" => state.subcompositor = Some(registry.bind::<WlSubcompositor, _, _>(name, version.min(1), qh, ())),
             "wl_shm" => state.shm = Some(registry.bind::<WlShm, _, _>(name, version.min(1), qh, ())),
             "zwlr_layer_shell_v1" => state.layer_shell = Some(registry.bind::<ZwlrLayerShellV1, _, _>(name, version.min(4), qh, ())),
             "zxdg_output_manager_v1" => state.xdg_output_manager = Some(registry.bind::<ZxdgOutputManagerV1, _, _>(name, version.min(3), qh, ())),
@@ -3409,7 +3841,7 @@ impl Dispatch<WlRegistry, ()> for UiState {
                     info: OutputInfo { global_name: name, logical: LogicalRect { x: 0, y: 0, width: 1, height: 1 }, scale: 1 },
                     output,
                     xdg_output: None,
-                    mode_pixels: None,
+                    size: OutputSizeSource::default(),
                     position: OutputPositionSource::default(),
                 });
             }
@@ -3436,6 +3868,9 @@ impl Dispatch<WlSeat, ()> for UiState {
 
 impl Dispatch<WlPointer, ()> for UiState {
     fn event(state: &mut Self, _: &WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if state.input_locked() {
+            return;
+        }
         match event {
             wl_pointer::Event::Enter { surface_x, surface_y, surface, .. } => {
                 state.pointer_x = surface_x as i32;
@@ -3445,6 +3880,9 @@ impl Dispatch<WlPointer, ()> for UiState {
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
                 state.pointer_x = surface_x as i32;
                 state.pointer_y = surface_y as i32;
+                if state.window_picker.is_some() || state.window_action == Some(WindowAction::Open) {
+                    return;
+                }
                 let Some((x, y)) = state.pointer_global_position() else {
                     return;
                 };
@@ -3473,8 +3911,11 @@ impl Dispatch<WlPointer, ()> for UiState {
                             request_render(state, false);
                         }
                     }
-                } else if state.drag.update(x, y) {
-                    request_render(state, false);
+                } else {
+                    state.cancel_badge_click_on_drag(x, y);
+                    if state.drag.update(x, y) {
+                        request_render(state, false);
+                    }
                 }
             }
             wl_pointer::Event::Button { button, state: button_state, .. } if button == BTN_LEFT => {
@@ -3484,6 +3925,15 @@ impl Dispatch<WlPointer, ()> for UiState {
                 let Some((x, y)) = state.pointer_global_position() else {
                     return;
                 };
+                if let Some(picker) = state.window_picker.as_mut() {
+                    if button_state == wl_pointer::ButtonState::Pressed && picker.toggle_at(x, y) {
+                        request_render(state, false);
+                    }
+                    return;
+                }
+                if state.window_action == Some(WindowAction::Open) {
+                    return;
+                }
                 match button_state {
                     wl_pointer::ButtonState::Pressed => {
                         // A click means the user is interacting with the box,
@@ -3507,11 +3957,18 @@ impl Dispatch<WlPointer, ()> for UiState {
                                             }))
                                 });
                         } else if !state.editing {
+                            if state.drag == DragState::Idle && state.screen_badges_visible() {
+                                state.pressed_screen_badge = state.screen_badge_at(x, y);
+                            }
                             state.drag.begin(x, y);
                             state.selection_anchor = Some((x, y));
                         }
                     }
                     wl_pointer::ButtonState::Released => {
+                        if state.release_screen_badge(x, y) {
+                            request_render(state, false);
+                            return;
+                        }
                         if let Some(drag_mode) = state.edit_drag.take() {
                             // Finished one edit drag; stay in edit mode.
                             // capture_pending retains the old hole until the
@@ -3547,6 +4004,9 @@ impl Dispatch<WlPointer, ()> for UiState {
                             // select, so the drag is discarded instead and the
                             // user drags again.
                             discard_spanning_long_selection(state);
+                            if !state.long_mode && state.drag.is_finished() {
+                                state.capture_action = Some(CaptureAction::Save);
+                            }
                         }
                     }
                     _ => {}
@@ -3603,33 +4063,52 @@ impl Dispatch<ZwlrLayerSurfaceV1, u32> for UiState {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let zwlr_layer_surface_v1::Event::Configure { serial, width, height } = event {
-            layer_surface.ack_configure(serial);
-            crate::trace_log!("configure: output={} size={}x{}", name, width, height);
-            if state.shm.is_none() {
-                state.drag = DragState::Cancelled;
-                return;
+        match event {
+            zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
+                layer_surface.ack_configure(serial);
+                crate::trace_log!("configure: output={} size={}x{}", name, width, height);
+                if state.shm.is_none() {
+                    state.drag = DragState::Cancelled;
+                    return;
+                }
+                let Some(overlay) = state.overlays.iter_mut().find(|overlay| overlay.output_name == *name) else {
+                    return;
+                };
+                overlay.logical_width = (width as i32).max(1);
+                overlay.logical_height = (height as i32).max(1);
+                overlay.configured = true;
+                refresh_overlay_surface(state, *name, qh);
+                if let Some(compact) = state.overlays.iter_mut()
+                    .find(|overlay| overlay.output_name == *name)
+                    .and_then(|overlay| overlay.compact_window.as_mut())
+                {
+                    compact.ack_configure();
+                }
+                render_overlays(state);
             }
-            let Some(overlay) = state.overlays.iter_mut().find(|overlay| overlay.output_name == *name) else {
-                return;
-            };
-            overlay.logical_width = (width as i32).max(1);
-            overlay.logical_height = (height as i32).max(1);
-            overlay.configured = true;
-            refresh_overlay_surface(state, *name, qh);
-            render_overlays(state);
+            zwlr_layer_surface_v1::Event::Closed if state.window_picker.is_some() => {
+                state.overlays.retain(|overlay| overlay.output_name != *name);
+                if state.pointer_output_name == Some(*name) {
+                    state.pointer_output_name = None;
+                }
+                if state.overlays.is_empty() {
+                    state.drag = DragState::Cancelled;
+                }
+            }
+            _ => {}
         }
     }
 }
 
 impl Dispatch<WlBuffer, BufferId> for UiState {
-    fn event(state: &mut Self, _: &WlBuffer, _: wayland_client::protocol::wl_buffer::Event, id: &BufferId, _: &Connection, _: &QueueHandle<Self>) {
+    fn event(state: &mut Self, released: &WlBuffer, _: wayland_client::protocol::wl_buffer::Event, id: &BufferId, _: &Connection, _: &QueueHandle<Self>) {
         crate::trace_log!("wl_buffer: release received output={} index={}", id.output_name, id.index);
         if let Some(buffer) = state
             .overlays
             .iter_mut()
             .find(|overlay| overlay.output_name == id.output_name)
             .and_then(|overlay| overlay.buffers.get_mut(id.index))
+            .filter(|buffer| buffer.buffer == *released)
         {
             buffer.available = true;
         }
@@ -3638,26 +4117,27 @@ impl Dispatch<WlBuffer, BufferId> for UiState {
 }
 
 impl Dispatch<WlOutput, u32> for UiState {
-    fn event(state: &mut Self, _: &WlOutput, event: wl_output::Event, name: &u32, _: &Connection, _: &QueueHandle<Self>) {
+    fn event(state: &mut Self, _: &WlOutput, event: wl_output::Event, name: &u32, _: &Connection, qh: &QueueHandle<Self>) {
         let Some(output) = state.outputs.iter_mut().find(|output| output.info.global_name == *name) else {
             return;
         };
         match event {
             wl_output::Event::Scale { factor } => output.info.scale = factor.max(1),
-            wl_output::Event::Geometry { x, y, .. } => {
+            wl_output::Event::Geometry { x, y, transform, .. } => {
                 output.position.set_geometry(x, y);
                 output.resolve_logical_position();
+                output.size.transform = transform.into_result().ok();
+                output.resolve_logical_size();
             }
-            wl_output::Event::Mode { flags, width, height, .. } => {
-                if matches!(flags, WEnum::Value(flags) if flags.contains(wl_output::Mode::Current)) {
-                    output.mode_pixels = Some((width.max(1), height.max(1)));
-                }
-                // Without xdg_output the mode is the only size there is; it is
-                // the pixel size, which is what this fallback always assumed.
-                if output.info.logical.width <= 1 && output.info.logical.height <= 1 {
-                    output.info.logical.width = width;
-                    output.info.logical.height = height;
-                }
+            wl_output::Event::Mode { flags: WEnum::Value(flags), width, height, .. }
+                if flags.contains(wl_output::Mode::Current) =>
+            {
+                output.size.native_mode = Some((width.max(1), height.max(1)));
+                output.resolve_logical_size();
+            }
+            wl_output::Event::Done if window::uses_compact(state) => {
+                refresh_overlay_surface(state, *name, qh);
+                request_render(state, false);
             }
             _ => {}
         }
@@ -3665,7 +4145,7 @@ impl Dispatch<WlOutput, u32> for UiState {
 }
 
 impl Dispatch<ZxdgOutputV1, u32> for UiState {
-    fn event(state: &mut Self, _: &ZxdgOutputV1, event: zxdg_output_v1::Event, name: &u32, _: &Connection, _: &QueueHandle<Self>) {
+    fn event(state: &mut Self, _: &ZxdgOutputV1, event: zxdg_output_v1::Event, name: &u32, _: &Connection, qh: &QueueHandle<Self>) {
         let Some(output) = state.outputs.iter_mut().find(|output| output.info.global_name == *name) else {
             return;
         };
@@ -3675,10 +4155,14 @@ impl Dispatch<ZxdgOutputV1, u32> for UiState {
                 output.resolve_logical_position();
             }
             zxdg_output_v1::Event::LogicalSize { width, height } => {
-                output.info.logical.width = width.max(1);
-                output.info.logical.height = height.max(1);
+                output.size.xdg_logical = Some((width.max(1), height.max(1)));
+                output.resolve_logical_size();
             }
-            _ => {}
+            _ => return,
+        }
+        if window::uses_compact(state) {
+            refresh_overlay_surface(state, *name, qh);
+            request_render(state, false);
         }
     }
 }
@@ -3700,6 +4184,9 @@ impl Dispatch<ZxdgOutputManagerV1, ()> for UiState {
 }
 
 delegate_noop!(UiState: ignore WlSurface);
+delegate_noop!(UiState: ignore WlSubcompositor);
+delegate_noop!(UiState: ignore WlSubsurface);
+delegate_noop!(UiState: ignore WlBuffer);
 delegate_noop!(UiState: ignore WpViewport);
 delegate_noop!(UiState: ignore WpViewporter);
 delegate_noop!(UiState: ignore WpFractionalScaleManagerV1);
@@ -4040,18 +4527,97 @@ mod tests {
         assert_eq!(overlay_buffer_size((1280, 720), Some((1920, 1080)), None, 180, false), (1280, 720));
     }
 
-    /// The mode is the density source only when it describes the same shape as
-    /// the logical size; a rotated output reports the unrotated mode.
     #[test]
     fn the_output_mode_is_a_density_source_only_when_the_shape_matches() {
         // 1920x1080 mode, 1280x720 logical: 1.5.
         assert_eq!(mode_pixels_for(Some((1920, 1080)), (1280, 720)), Some((1920, 1080)));
         // Same shape with xdg_output rounding: 1.5 of 1281x721 is not integral.
         assert_eq!(mode_pixels_for(Some((1920, 1080)), (1281, 721)), Some((1920, 1080)));
-        // Rotated: the mode is landscape, the logical size is portrait.
+        // A landscape mode that still disagrees with the logical shape is ignored.
         assert_eq!(mode_pixels_for(Some((1920, 1080)), (720, 1280)), None);
-        // No mode event (wl_output below version 4).
+        // No current mode event yet.
         assert_eq!(mode_pixels_for(None, (1280, 720)), None);
+    }
+
+    #[test]
+    fn rotated_output_uses_the_current_mode_in_display_axes() {
+        use std::os::unix::net::UnixStream;
+        use wayland_client::Proxy;
+        use wl_output::Transform;
+
+        let (client, _peer) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let queue = conn.new_event_queue::<UiState>();
+        let qh = queue.handle();
+        let backend = conn.backend().downgrade();
+        let output = WlOutput::inert(backend.clone());
+        let xdg_output = ZxdgOutputV1::inert(backend);
+        let geometry = |transform| wl_output::Event::Geometry {
+            x: 0,
+            y: 0,
+            physical_width: 0,
+            physical_height: 0,
+            subpixel: WEnum::Value(wl_output::Subpixel::Unknown),
+            make: String::new(),
+            model: String::new(),
+            transform: WEnum::Value(transform),
+        };
+        let mode = |flags, width, height| wl_output::Event::Mode {
+            flags: WEnum::Value(flags),
+            width,
+            height,
+            refresh: 0,
+        };
+        let send = |state: &mut UiState, name, event| {
+            <UiState as Dispatch<WlOutput, u32>>::event(state, &output, event, &name, &conn, &qh);
+        };
+        let size = |state: &UiState, index: usize| {
+            let logical = state.outputs[index].info.logical;
+            (logical.width, logical.height)
+        };
+
+        for (transform, mode_first) in [(Transform::_90, true), (Transform::_270, false)] {
+            let mut state = ui_state();
+            for name in [1, 2] {
+                state.outputs.push(OutputRuntime {
+                    info: OutputInfo {
+                        global_name: name,
+                        logical: LogicalRect { x: 0, y: 0, width: 1, height: 1 },
+                        scale: 1,
+                    },
+                    output: output.clone(),
+                    xdg_output: None,
+                    size: OutputSizeSource::default(),
+                    position: OutputPositionSource::default(),
+                });
+            }
+            send(&mut state, 2, mode(wl_output::Mode::Current, 1920, 1080));
+            send(&mut state, 1, mode(wl_output::Mode::Preferred, 800, 600));
+            assert_eq!(size(&state, 0), (1, 1));
+            let current = mode(wl_output::Mode::Current, 2560, 1440);
+            let geometry_event = geometry(transform);
+            let events = if mode_first { [current, geometry_event] } else { [geometry_event, current] };
+            for event in events {
+                send(&mut state, 1, event);
+            }
+            assert_eq!(size(&state, 0), (1440, 2560));
+            assert_eq!(size(&state, 1), (1920, 1080));
+
+            <UiState as Dispatch<ZxdgOutputV1, u32>>::event(
+                &mut state,
+                &xdg_output,
+                zxdg_output_v1::Event::LogicalSize { width: 720, height: 1280 },
+                &1,
+                &conn,
+                &qh,
+            );
+            send(&mut state, 1, geometry(Transform::Flipped90));
+            send(&mut state, 1, mode(wl_output::Mode::Current, 1920, 1080));
+            let logical = size(&state, 0);
+            assert_eq!(logical, (720, 1280));
+            let pixels = mode_pixels_for(state.outputs[0].size.display_mode(), logical);
+            assert_eq!(overlay_buffer_size(logical, None, pixels, 120, true), (1080, 1920));
+        }
     }
 
     #[test]
@@ -4408,7 +4974,7 @@ mod tests {
         assert_ne!(state.live_state_seq, seq, "every overlay must repaint");
         apply_key_action(&mut state, KeyAction::ToggleDebugCanvas);
         assert!(!state.debug_canvas_view);
-        // While the box is being edited, E owns the keyboard.
+        // While the box is being adjusted, the debug view is unavailable.
         state.editing = true;
         assert_eq!(resolve_key_action(&state, KEY_R), KeyAction::Ignore);
     }
@@ -4465,36 +5031,75 @@ mod tests {
         assert_eq!(pixel(&debug, 50, 29), OVERLAY_DEBUG_BORDER_BGRA);
     }
 
-    /// The preview draw splits its rows across helpers; a split row range must
-    /// produce exactly the serial pixels, for the contiguous (1:1) and scaled
-    /// mappings, with an opaque and a ragged snapshot, and with a hole that
-    /// covers whole rows and one that only crosses part of a row.
+    #[test]
+    fn preview_chunks_balance_visible_pixels_without_empty_tasks() {
+        let footprint = LogicalRect { x: 20, y: 10, width: 100, height: 100 };
+        let partial = LogicalRect { x: 30, y: 20, width: 80, height: 80 };
+        let bands = preview_row_bands(footprint, Some(partial));
+        let chunks: Vec<_> = preview_row_chunks(&bands, 3_600, 4).collect();
+        assert_eq!(chunks, [10..19, 19..60, 60..101, 101..110]);
+
+        let full_rows = LogicalRect { y: 12, height: 96, ..footprint };
+        let bands = preview_row_bands(footprint, Some(full_rows));
+        let chunks: Vec<_> = preview_row_chunks(&bands, 400, 4).collect();
+        assert_eq!(chunks, [10..11, 11..12, 12..109, 109..110]);
+
+        let almost_hidden = LogicalRect { height: 99, ..footprint };
+        let bands = preview_row_bands(footprint, Some(almost_hidden));
+        let chunks: Vec<_> = preview_row_chunks(&bands, 100, 4).collect();
+        assert_eq!(chunks, [109..110]);
+
+        let bands = preview_row_bands(footprint, Some(footprint));
+        assert_eq!(preview_row_chunks(&bands, 0, 4).next(), None);
+    }
+
+    /// A split draw must match the serial pixels in both mappings, including
+    /// ragged snapshots and holes that cover whole or partial footprint rows.
     #[test]
     fn split_preview_draw_matches_the_serial_pixels() {
-        let width = 1200u32;
-        let height = 800u32;
-        let output = LogicalRect { x: 0, y: 0, width: 800, height: 600 };
+        let (width, height) = (180, 139);
+        let output = LogicalRect { x: 0, y: 0, width, height };
+        let viewport = LogicalRect { x: 7, y: 3, width: 141, height: 127 };
         for (capture, viewport, selection, opaque) in [
-            (LogicalRect { x: 0, y: 0, width: 1200, height: 800 }, LogicalRect { x: 0, y: 0, width: 1200, height: 800 }, LogicalRect { x: 0, y: 0, width: 1200, height: 800 }, true),
-            (LogicalRect { x: 0, y: 0, width: 1200, height: 800 }, LogicalRect { x: 0, y: 0, width: 1200, height: 800 }, LogicalRect { x: 100, y: 50, width: 700, height: 500 }, true),
-            (LogicalRect { x: 0, y: 0, width: 900, height: 600 }, LogicalRect { x: 0, y: 0, width: 900, height: 600 }, LogicalRect { x: 50, y: 40, width: 800, height: 700 }, false),
-            (LogicalRect { x: 0, y: 0, width: 800, height: 600 }, LogicalRect { x: 10, y: 20, width: 700, height: 500 }, LogicalRect { x: 30, y: 40, width: 600, height: 400 }, true),
+            ((141, 127), viewport, output, true),
+            ((141, 127), viewport, LogicalRect { y: 27, height: 58, ..viewport }, true),
+            ((141, 127), viewport, LogicalRect { width: 140, ..viewport }, false),
+            ((101, 79), viewport, LogicalRect { x: 23, y: 29, width: 58, height: 81 }, false),
         ] {
+            let (image_width, image_height) = (141usize, 127usize);
+            let mut image = solid_image(image_width as u32, image_height as u32, &[]);
+            for (index, pixel) in image.data.chunks_exact_mut(4).enumerate() {
+                let x = index % image_width;
+                let y = index / image_width;
+                pixel.copy_from_slice(&[
+                    (x * 7) as u8,
+                    (y * 11) as u8,
+                    (x + y * 3) as u8,
+                    if opaque || (x + y) % 3 != 0 { 255 } else { 0 },
+                ]);
+            }
             let preview = LongPreviewSnapshot {
-                image: solid_image(width, height, &[(0, height, [30, 60, 90, 255])]),
+                image,
                 opaque,
                 current_origin_x: 0,
                 current_origin_y: 0,
                 viewport_rect: viewport,
-                capture_width: capture.width as u32,
-                capture_height: capture.height as u32,
+                capture_width: capture.0,
+                capture_height: capture.1,
             };
-            let _ = selection;
-            let mut serial = vec![0u8; (width as usize) * (height as usize) * 4];
-            let mut split = serial.clone();
-            draw_preview_on_overlay_with_threads(&mut serial, width as i32, height as i32, &preview, output, Some(selection), 1);
-            draw_preview_on_overlay_with_threads(&mut split, width as i32, height as i32, &preview, output, Some(selection), 4);
-            assert_eq!(serial, split, "capture {:?} viewport {:?} selection {:?} opaque {opaque}", capture, viewport, selection);
+            let base = vec![17; (width * height * 4) as usize];
+            let mut serial = base.clone();
+            draw_preview_on_overlay_with_threads(
+                &mut serial, width, height, &preview, output, Some(selection), 1,
+            );
+            assert_eq!(serial == base, selection == output);
+            for threads in [2, 4] {
+                let mut split = base.clone();
+                draw_preview_on_overlay_with_threads(
+                    &mut split, width, height, &preview, output, Some(selection), threads,
+                );
+                assert_eq!(split, serial, "{threads} threads, capture {capture:?}, hole {selection:?}");
+            }
         }
     }
 
@@ -4799,17 +5404,19 @@ mod tests {
         assert_eq!(digit_key_index(KEY_H), None);
     }
 
-    /// `0` is the whole desktop: the union of every output rectangle. The
-    /// digit keys next to it stay per-output, and both only work before a
-    /// selection exists (a finished box is not replaced by a key press).
     #[test]
-    fn zero_key_selects_every_screen_as_one_image() {
+    fn s_opens_the_picker_without_capturing_and_numbers_stay_immediate() {
         let mut state = ui_state();
+        assert!(!state.screen_badges_visible());
+        assert_eq!(resolve_key_action(&state, KEY_DIGIT_FIRST), KeyAction::CaptureOutputByIndex(0));
         assert_eq!(resolve_key_action(&state, KEY_ZERO), KeyAction::CaptureAllOutputs);
-        // Without outputs there is no rectangle to select; the state is left
-        // alone rather than finishing an empty selection.
-        apply_key_action(&mut state, KeyAction::CaptureAllOutputs);
+        assert_eq!(resolve_key_action(&state, KEY_S), KeyAction::OpenScreenPicker);
+        apply_key_action(&mut state, KeyAction::OpenScreenPicker);
+        assert!(state.screen_badges_visible());
         assert_eq!(state.drag, DragState::Idle);
+        assert!(selection_loop_active(&state));
+        assert_eq!(resolve_key_action(&state, KEY_DIGIT_FIRST), KeyAction::CaptureOutputByIndex(0));
+        assert_eq!(resolve_key_action(&state, KEY_ZERO), KeyAction::CaptureAllOutputs);
         // The rect is the bounding box of the outputs, computed by the same
         // union the edit-drag bounds use.
         let left = OutputInfo { global_name: 1, logical: LogicalRect { x: 0, y: 20, width: 100, height: 80 }, scale: 1 };
@@ -4822,6 +5429,7 @@ mod tests {
         // like the 1-9 keys.
         state.long_mode = true;
         assert_eq!(resolve_key_action(&state, KEY_ZERO), KeyAction::Ignore);
+        assert_eq!(resolve_key_action(&state, KEY_S), KeyAction::Ignore);
         state.long_mode = false;
         state.drag = DragState::Finished(SELECTED);
         assert_eq!(resolve_key_action(&state, KEY_ZERO), KeyAction::Ignore);
@@ -4955,6 +5563,88 @@ mod tests {
         UiState::unbound(Vec::new(), false, crate::config::DEFAULT_BORDER_WIDTH)
     }
 
+    #[test]
+    fn custom_shortcuts_keep_their_mode_specific_behavior() {
+        let mut state = ui_state();
+        state.shortcuts = Config::parse("\
+            shortcut.window_mode = F1\n\
+            shortcut.up = F2\n\
+            shortcut.confirm_region = F3\n\
+            shortcut.confirm_picker = F4\n\
+            shortcut.screen_1 = F5\n\
+            shortcut.screen_picker = F6\n\
+            shortcut.pin = F7\n\
+            shortcut.debug_canvas = F8\n").shortcuts;
+        // Linux key codes for the physical F1–F8 positions.
+        let [window, up, region, picker, screen, screens, pin, debug] = [59, 60, 61, 62, 63, 64, 65, 66];
+        let key = |state: &UiState, physical| resolve_key_action(state, physical);
+
+        assert_eq!(key(&state, KEY_W), KeyAction::Ignore);
+        assert_eq!(key(&state, window), KeyAction::ToggleWindowMode);
+        assert_eq!(key(&state, up), KeyAction::Ignore);
+        assert_eq!(key(&state, screens), KeyAction::OpenScreenPicker);
+        assert_eq!(key(&state, screen), KeyAction::CaptureOutputByIndex(0));
+        state.drag = DragState::Finished(SELECTED);
+        state.editing = true;
+        assert_eq!(key(&state, region), KeyAction::ConfirmSelection(CaptureAction::Save));
+        assert_eq!(key(&state, picker), KeyAction::Ignore);
+        state.drag = DragState::Idle;
+        state.editing = false;
+
+        apply_key_action(&mut state, KeyAction::OpenScreenPicker);
+        state.selected_screens.insert(1);
+        assert_eq!(key(&state, screen), KeyAction::CaptureOutputByIndex(0));
+        assert_eq!(key(&state, region), KeyAction::Ignore);
+        assert_eq!(key(&state, picker), KeyAction::ConfirmScreens(CaptureAction::Save));
+        assert_eq!(key(&state, pin), KeyAction::ConfirmScreens(CaptureAction::Pin));
+
+        state.window_picker = Some(WindowPicker::default());
+        assert_eq!(key(&state, window), KeyAction::ToggleWindowMode);
+        assert_eq!(key(&state, up), KeyAction::NavigateWindows(WindowNavigation::Up));
+        assert_eq!(key(&state, screen), KeyAction::Ignore);
+        assert_eq!(key(&state, region), KeyAction::Ignore);
+        assert_eq!(key(&state, picker), KeyAction::ConfirmWindows(CaptureAction::Save));
+        assert_eq!(key(&state, pin), KeyAction::ConfirmWindows(CaptureAction::Pin));
+
+        state.window_picker = None;
+        state.long_mode = true;
+        state.drag = DragState::Finished(SELECTED);
+        state.render_scope = Some(1);
+        assert_eq!(key(&state, window), KeyAction::Ignore);
+        assert_eq!(key(&state, up), KeyAction::HintDirection(SearchDirection::Up));
+        assert_eq!(key(&state, KEY_UP), KeyAction::Ignore);
+        assert_eq!(key(&state, debug), KeyAction::ToggleDebugCanvas);
+        assert_eq!(key(&state, KEY_SPACE), KeyAction::Ignore);
+        assert_eq!(key(&state, region), KeyAction::ConfirmSelection(CaptureAction::Save));
+        assert_eq!(key(&state, picker), KeyAction::Ignore);
+        assert_eq!(key(&state, pin), KeyAction::ConfirmSelection(CaptureAction::Pin));
+    }
+
+    #[test]
+    fn display_bookkeeping_alone_does_not_end_the_window_picker() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let mut session = SelectionSession {
+            event_queue: conn.new_event_queue(),
+            conn,
+            state: ui_state(),
+        };
+        session.state.window_picker = Some(WindowPicker::default());
+        // wl_display.delete_id for a retired object, with no user events.
+        // The socket is readable but the backend returns WouldBlock after
+        // consuming the message internally. A real disconnect still fails.
+        for word in [1u32, (12 << 16) | 1, 23] {
+            server.write_all(&word.to_ne_bytes()).unwrap();
+        }
+        session.dispatch_poll(50).unwrap();
+        assert!(!session.state.input_locked());
+        drop(server);
+        assert!(session.dispatch_poll(50).is_err());
+    }
+
     /// The `L` handover releases the unselected outputs' buffers; a later
     /// `configure`/`preferred_scale` must not allocate them back.
     #[test]
@@ -5005,46 +5695,246 @@ mod tests {
     }
 
     #[test]
+    fn window_picker_confirms_without_an_explicit_selection() {
+        let mut state = ui_state();
+        let action = resolve_key_action(&state, KEY_W);
+        apply_key_action(&mut state, action);
+        assert_eq!(state.window_action, Some(WindowAction::Open));
+        assert!(!selection_loop_active(&state));
+        assert_eq!(resolve_key_action(&state, KEY_E), KeyAction::Ignore);
+
+        for (key, expected) in [
+            (KEY_ENTER, CaptureAction::Save),
+            (KEY_KPENTER, CaptureAction::Save),
+            (KEY_E, CaptureAction::Edit),
+            (KEY_P, CaptureAction::Pin),
+        ] {
+            let mut state = ui_state();
+            state.window_picker = Some(WindowPicker::default());
+            for ignored in [KEY_SPACE, KEY_C, KEY_L, KEY_H, KEY_ZERO, KEY_S, KEY_DIGIT_FIRST] {
+                assert_eq!(resolve_key_action(&state, ignored), KeyAction::Ignore);
+            }
+            let action = resolve_key_action(&state, key);
+            assert_eq!(action, KeyAction::ConfirmWindows(expected));
+            apply_key_action(&mut state, action);
+            assert_eq!(state.window_action, Some(WindowAction::Confirm));
+            assert_eq!(state.capture_action, Some(expected));
+        }
+    }
+
+    #[test]
+    fn picked_screens_omit_the_unselected_output_between_them() {
+        let outputs = [41, 19, 27].into_iter().enumerate().map(|(index, global_name)| OutputInfo {
+            global_name,
+            logical: LogicalRect { x: 100 * index as i32, y: -20, width: 100, height: 80 },
+            scale: 1,
+        }).collect();
+        let viewport = picked_screen_viewport(&HashSet::from([27, 41]), outputs).unwrap();
+        assert_eq!(viewport.regions.iter().map(|region| region.output_global_name).collect::<Vec<_>>(), [41, 27]);
+        assert_eq!(viewport.capture_size(&[]).unwrap(), (200, 80));
+        assert_eq!(viewport.capture_regions(&[])[1].dst_x, 100);
+    }
+
+    #[test]
+    fn screen_clicks_toggle_the_same_output_and_leave_keyboard_shortcuts_intact() {
+        let mut state = ui_state();
+        apply_key_action(&mut state, KeyAction::OpenScreenPicker);
+        assert_eq!(resolve_key_action(&state, KEY_ENTER), KeyAction::Ignore);
+        assert_eq!(resolve_key_action(&state, KEY_E), KeyAction::Ignore);
+        assert_eq!(resolve_key_action(&state, KEY_P), KeyAction::Ignore);
+        assert!(!state.toggle_screen_badge(41, Some(19)));
+        assert!(state.toggle_screen_badge(41, Some(41)));
+        assert!(state.toggle_screen_badge(27, Some(27)));
+        assert!(state.toggle_screen_badge(41, Some(41)));
+        assert_eq!(state.selected_screens, HashSet::from([27]));
+        assert_eq!(resolve_key_action(&state, KEY_ENTER), KeyAction::ConfirmScreens(CaptureAction::Save));
+        assert_eq!(resolve_key_action(&state, KEY_ZERO), KeyAction::CaptureAllOutputs);
+        assert_eq!(resolve_key_action(&state, KEY_DIGIT_FIRST), KeyAction::CaptureOutputByIndex(0));
+        assert_eq!(resolve_key_action(&state, KEY_SPACE), KeyAction::Ignore);
+
+        state.drag.begin(20, 30);
+        state.pressed_screen_badge = Some(27);
+        assert!(state.screen_badges_visible());
+        assert_eq!(resolve_key_action(&state, KEY_P), KeyAction::Ignore);
+        state.cancel_badge_click_on_drag(24, 30);
+        assert!(!state.screen_badges_visible());
+        assert!(matches!(state.drag, DragState::Dragging { .. }));
+    }
+
+    #[test]
+    fn screen_confirmation_records_the_action_only_for_a_valid_selection() {
+        use std::os::unix::net::UnixStream;
+        use wayland_client::Proxy;
+
+        let (client, _peer) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        for (key, expected) in [(KEY_E, CaptureAction::Edit), (KEY_P, CaptureAction::Pin)] {
+            let mut state = ui_state();
+            apply_key_action(&mut state, KeyAction::OpenScreenPicker);
+            state.selected_screens.insert(27);
+            let action = resolve_key_action(&state, key);
+            assert_eq!(action, KeyAction::ConfirmScreens(expected));
+
+            // The selection may refer to an output no longer in the layout.
+            apply_key_action(&mut state, action);
+            assert!(state.capture_action.is_none());
+            assert!(selection_loop_active(&state));
+
+            state.outputs.push(OutputRuntime {
+                info: OutputInfo { global_name: 27, logical: SELECTED, scale: 1 },
+                output: WlOutput::inert(conn.backend().downgrade()),
+                xdg_output: None,
+                size: OutputSizeSource::default(),
+                position: OutputPositionSource::default(),
+            });
+            apply_key_action(&mut state, action);
+            assert_eq!(state.screen_viewport.as_ref().unwrap().regions[0].output_global_name, 27);
+            assert_eq!(state.capture_action, Some(expected));
+            assert!(!selection_loop_active(&state));
+        }
+    }
+
+    #[test]
+    fn w_requests_a_return_to_normal_only_from_window_mode() {
+        let mut state = ui_state();
+        state.window_picker = Some(WindowPicker::default());
+        let action = resolve_key_action(&state, KEY_W);
+        apply_key_action(&mut state, action);
+        assert_eq!(state.window_action, Some(WindowAction::ReturnToNormal));
+        state.window_picker = None;
+        state.window_action = None;
+        state.long_mode = true;
+        assert_eq!(resolve_key_action(&state, KEY_W), KeyAction::Ignore);
+    }
+
+    #[test]
     fn enter_key_resolves_to_confirm_while_editing_normal_selection() {
         let mut state = ui_state();
         state.drag = DragState::Finished(SELECTED);
         state.editing = true;
-        assert_eq!(resolve_key_action(&state, KEY_ENTER), KeyAction::ConfirmSelection);
-        assert_eq!(resolve_key_action(&state, KEY_SPACE), KeyAction::ConfirmSelection);
+        let confirm = KeyAction::ConfirmSelection(CaptureAction::Save);
+        assert_eq!(resolve_key_action(&state, KEY_ENTER), confirm);
+        assert_eq!(resolve_key_action(&state, KEY_SPACE), confirm);
         // Confirming leaves edit mode so the selection loop returns the rect.
-        apply_key_action(&mut state, KeyAction::ConfirmSelection);
+        apply_key_action(&mut state, confirm);
         assert!(!state.editing);
         assert_eq!(state.drag, DragState::Finished(SELECTED));
+        assert_eq!(state.capture_action, Some(CaptureAction::Save));
     }
 
     #[test]
-    fn enter_key_finishes_long_capture_from_edit_mode() {
+    fn confirmation_keys_finish_running_long_capture_in_or_out_of_adjustment() {
+        for (key, expected) in [
+            (KEY_ENTER, CaptureAction::Save),
+            (KEY_SPACE, CaptureAction::Save),
+            (KEY_E, CaptureAction::Edit),
+            (KEY_P, CaptureAction::Pin),
+        ] {
+            for editing in [false, true] {
+                let mut state = ui_state();
+                state.long_mode = true;
+                state.render_scope = Some(1);
+                state.drag = DragState::Finished(SELECTED);
+                state.editing = editing;
+                let action = resolve_key_action(&state, key);
+                apply_key_action(&mut state, action);
+                assert!(!state.editing);
+                assert!(state.long_finish_requested);
+                assert_eq!(state.capture_action, Some(expected));
+                for later in [KEY_E, KEY_P, KEY_ENTER, KEY_ESC, KEY_C] {
+                    assert_eq!(resolve_key_action(&state, later), KeyAction::Ignore);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn notification_keys_do_not_finish_long_capture_before_handover() {
         let mut state = ui_state();
         state.long_mode = true;
-        state.drag = DragState::Finished(SELECTED);
+        for drag in [
+            DragState::Idle,
+            DragState::Dragging { origin_x: 10, origin_y: 20, current_x: 40, current_y: 60 },
+            DragState::Finished(SELECTED),
+        ] {
+            state.drag = drag;
+            for key in [KEY_E, KEY_P] {
+                let action = resolve_key_action(&state, key);
+                assert_eq!(action, KeyAction::Ignore);
+                apply_key_action(&mut state, action);
+                assert!(!state.long_finish_requested);
+                assert!(state.capture_action.is_none());
+            }
+        }
         state.editing = true;
         let action = resolve_key_action(&state, KEY_ENTER);
         apply_key_action(&mut state, action);
         assert!(!state.editing);
-        assert!(state.long_finish_requested);
+        assert!(!selection_loop_active(&state));
+        assert!(!state.long_finish_requested);
+        assert!(state.capture_action.is_none());
     }
 
     #[test]
-    fn e_key_finalizes_drag_into_editable_rectangle() {
+    fn notification_keys_confirm_the_current_global_drag_rectangle() {
+        for (key, expected) in [(KEY_E, CaptureAction::Edit), (KEY_P, CaptureAction::Pin)] {
+            let mut state = ui_state();
+            state.drag.begin(-130, 212);
+            state.drag.update(-64, 260);
+            // Pointer locals differ from the drag's saved global coordinates.
+            state.pointer_x = 36;
+            state.pointer_y = 60;
+            let action = resolve_key_action(&state, key);
+            apply_key_action(&mut state, action);
+            assert_eq!(state.drag.selected_rect(), Some(LogicalRect::from_points(-130, 212, -64, 260)));
+            assert_eq!(state.capture_action, Some(expected));
+            assert!(!selection_loop_active(&state));
+            assert!(state.input_locked());
+            for later in [KEY_E, KEY_P, KEY_ESC, KEY_C, KEY_W, KEY_L, KEY_DIGIT_FIRST] {
+                assert_eq!(resolve_key_action(&state, later), KeyAction::Ignore);
+            }
+        }
+    }
+
+    #[test]
+    fn c_key_finalizes_drag_into_adjustable_rectangle_then_e_or_p_confirms_it() {
+        for (key, expected) in [(KEY_E, CaptureAction::Edit), (KEY_P, CaptureAction::Pin)] {
+            let mut state = ui_state();
+            state.pointer_x = 50;
+            state.pointer_y = 40;
+            state.drag.begin(10, 10);
+            state.drag.update(50, 40);
+            let action = resolve_key_action(&state, KEY_C);
+            assert_eq!(action, KeyAction::ToggleEdit);
+            // Normal mode never changes overlay input mode.
+            assert_eq!(apply_key_action(&mut state, action), None);
+            assert!(state.editing);
+            assert!(state.capture_action.is_none());
+            assert_eq!(state.drag.selected_rect(), Some(LogicalRect::from_points(10, 10, 50, 40)));
+
+            state.drag = DragState::Finished(SELECTED);
+            let action = resolve_key_action(&state, key);
+            apply_key_action(&mut state, action);
+            assert!(!state.editing);
+            assert_eq!(state.drag.selected_rect(), Some(SELECTED));
+            assert_eq!(state.capture_action, Some(expected));
+        }
+    }
+
+    #[test]
+    fn tapping_c_again_confirms_a_normal_adjustment_as_save() {
         let mut state = ui_state();
-        state.pointer_x = 50;
-        state.pointer_y = 40;
-        state.drag = DragState::Dragging { origin_x: 10, origin_y: 10, current_x: 50, current_y: 40 };
-        assert_eq!(resolve_key_action(&state, KEY_E), KeyAction::ToggleEdit);
-        let mode = apply_key_action(&mut state, KeyAction::ToggleEdit);
-        // Normal mode never changes overlay input mode.
-        assert_eq!(mode, None);
-        assert!(state.editing);
-        assert_eq!(state.drag, DragState::Finished(LogicalRect::from_points(10, 10, 50, 40)));
+        state.drag = DragState::Finished(SELECTED);
+        state.editing = true;
+        let action = resolve_key_action(&state, KEY_C);
+        apply_key_action(&mut state, action);
+        assert_eq!(state.drag.selected_rect(), Some(SELECTED));
+        assert_eq!(state.capture_action, Some(CaptureAction::Save));
+        assert_eq!(resolve_key_action(&state, KEY_P), KeyAction::Ignore);
     }
 
     #[test]
-    fn e_key_toggle_requests_pointer_input_modes_only_in_long_mode() {
+    fn c_key_toggle_requests_pointer_input_modes_only_in_long_mode() {
         let mut state = ui_state();
         state.long_mode = true;
         state.drag = DragState::Finished(SELECTED);
@@ -5061,12 +5951,16 @@ mod tests {
     }
 
     #[test]
-    fn e_key_is_ignored_without_a_selection() {
+    fn c_e_and_p_are_ignored_without_a_selection() {
         let mut state = ui_state();
-        assert_eq!(resolve_key_action(&state, KEY_E), KeyAction::Ignore);
-        apply_key_action(&mut state, KeyAction::Ignore);
+        for key in [KEY_C, KEY_E, KEY_P] {
+            let action = resolve_key_action(&state, key);
+            assert_eq!(action, KeyAction::Ignore);
+            apply_key_action(&mut state, action);
+        }
         assert!(!state.editing);
         assert_eq!(state.drag, DragState::Idle);
+        assert!(state.capture_action.is_none());
     }
 
     #[test]
@@ -5351,27 +6245,26 @@ mod tests {
     fn the_cursor_frame_is_stored_as_a_patch_on_the_frozen_one() {
         let info = OutputInfo {
             global_name: 1,
-            logical: LogicalRect { x: 0, y: 0, width: 8, height: 4 },
+            logical: LogicalRect { x: 0, y: 0, width: 16, height: 8 },
             scale: 1,
         };
-        let base = frozen_test_output(info, 8, 4, [10, 10, 10, 255]);
-        let mut cursor = frozen_test_output(info, 8, 4, [10, 10, 10, 255]);
+        let base = frozen_test_output(info, 16, 8, [10, 10, 10, 255]);
+        let mut cursor = frozen_test_output(info, 16, 8, [10, 10, 10, 255]);
         // A 2x2 cursor at (3,1), which is all the two captures differ by.
         for y in 1..3 {
             for x in 3..5 {
-                let offset = (y * 8 + x) * 4;
+                let offset = (y * 16 + x) * 4;
                 cursor.data[offset..offset + 4].copy_from_slice(&[200, 200, 200, 255]);
             }
         }
 
-        let delta = CursorDelta::between(&base, &cursor);
-        assert_eq!(delta.bounds, Some((3, 1, 2, 2)));
-        assert_eq!(delta.rows.len(), 2, "only the two cursor rows carry a patch");
-        assert!(
-            delta.bytes <= 4 * std::mem::size_of::<(u32, [u8; 4])>(),
-            "the patch is the cursor's pixels, got {} bytes",
-            delta.bytes
-        );
+        let delta = CursorDelta::between(&base.to_image(false), Cow::Owned(cursor.to_image(false)));
+        let CursorDelta::Sparse(rows) = &delta else { panic!("expected a sparse cursor patch") };
+        assert_eq!(rows.len(), 2, "only the two cursor rows carry a patch");
+        assert_eq!(rows.iter().map(|(_, pixels)| pixels.len()).sum::<usize>(), 4);
+        let allocated = rows.capacity() * std::mem::size_of::<CursorPatchRow>()
+            + rows.iter().map(|(_, pixels)| pixels.capacity() * std::mem::size_of::<CursorPixel>()).sum::<usize>();
+        assert!(allocated <= CursorDelta::sparse_budget(16, 8));
 
         // Drawing with the patch reproduces the with-cursor frame exactly…
         let base_pixels = base.data.clone();
@@ -5379,18 +6272,18 @@ mod tests {
             cursor_delta: delta,
             ..base
         };
-        for y in 0..4 {
-            for x in 0..8 {
+        for y in 0..8 {
+            for x in 0..16 {
                 assert_eq!(
-                    frozen_pixel(&with_patch, 8, 4, x, y, true),
-                    frozen_base_pixel(&cursor, 8, 4, x, y),
+                    frozen_pixel(&with_patch, 16, 8, x, y, true),
+                    frozen_pixel(&cursor, 16, 8, x, y, false),
                     "with-cursor pixel ({x},{y})"
                 );
                 // …and without it, the frame the session stored.
-                let offset = (y * 8 + x) as usize * 4;
+                let offset = (y * 16 + x) as usize * 4;
                 let stored = &base_pixels[offset..offset + 4];
                 assert_eq!(
-                    frozen_pixel(&with_patch, 8, 4, x, y, false),
+                    frozen_pixel(&with_patch, 16, 8, x, y, false),
                     [stored[0], stored[1], stored[2], stored[3]],
                     "without-cursor pixel ({x},{y})"
                 );
@@ -5412,10 +6305,8 @@ mod tests {
         };
         let base = frozen_test_output(info, 4, 4, [10, 10, 10, 255]);
         let other = frozen_test_output(info, 2, 2, [90, 90, 90, 255]);
-        let delta = CursorDelta::between(&base, &other);
-        assert!(delta.is_empty());
-        assert_eq!(delta.bounds, None);
-        assert_eq!(delta.bytes, 0);
+        let delta = CursorDelta::between(&base.to_image(false), Cow::Owned(other.to_image(false)));
+        assert!(matches!(&delta, CursorDelta::Sparse(rows) if rows.capacity() == 0));
         // Reading through an empty patch is the base frame, not a panic.
         let with_patch = FrozenOutput {
             cursor_delta: delta,
@@ -5423,6 +6314,107 @@ mod tests {
         };
         let _ = &with_patch;
         assert_eq!(frozen_pixel(&with_patch, 4, 4, 1, 1, true), [10, 10, 10, 255]);
+    }
+
+    #[test]
+    fn identical_visible_rows_allocate_no_cursor_patch() {
+        let base = Image { width: 3, height: 2, stride: 16, format: Format::Argb8888, data: vec![7; 32] };
+        let mut other = base.clone();
+        other.data[12..16].fill(42);
+        other.data[28..32].fill(42);
+        let frozen = frozen_output_from_image(1, Cow::Borrowed(&base), Some(Cow::Borrowed(&other))).unwrap();
+        assert!(matches!(&frozen.cursor_delta, CursorDelta::Sparse(rows) if rows.capacity() == 0));
+        assert_eq!(frozen.to_image(true).data, base.data);
+    }
+
+    #[test]
+    fn dense_cursor_fallback_reuses_the_original_frame_for_display_and_export() {
+        let (width, height) = (24, 12);
+        let pixel_bytes = width * 4;
+        let stride = pixel_bytes + 8;
+        let logical = LogicalRect { x: -40, y: 80, width: 18, height: 9 };
+        let info = OutputInfo { global_name: 1, logical, scale: 2 };
+        let cache = build_overlay_render_cache(36, 18);
+
+        for with_cursor in [false, true] {
+            let mut base = Image {
+                width: width as u32,
+                height: height as u32,
+                stride: stride as u32,
+                format: Format::Argb8888,
+                data: vec![0x11; stride * height],
+            };
+            let mut cursor = base.clone();
+            for y in 0..height {
+                let start = y * stride;
+                for x in 0..width {
+                    let offset = start + x * 4;
+                    let original = [x as u8, y as u8, 20, 127];
+                    let updated = if x == 0 && y == 0 { original } else { [x as u8, y as u8, 90, 201] };
+                    base.data[offset..offset + 4].copy_from_slice(&original);
+                    cursor.data[offset..offset + 4].copy_from_slice(&updated);
+                }
+                cursor.data[start + pixel_bytes..start + stride].fill(0x22);
+            }
+            let base_ptr = base.data.as_ptr();
+            let cursor_ptr = cursor.data.as_ptr();
+            let cursor_capacity = cursor.data.capacity();
+            let mut expected = if with_cursor { cursor.data.clone() } else { base.data.clone() };
+            for row in expected.chunks_exact_mut(stride) {
+                row[pixel_bytes..].fill(0x11);
+            }
+            if with_cursor {
+                let borrowed = frozen_output_from_image(1, Cow::Borrowed(&base), Some(Cow::Borrowed(&cursor))).unwrap();
+                let borrowed = borrowed.into_capture(true).image.data;
+                assert_ne!(borrowed.as_ptr(), cursor_ptr);
+                assert_eq!(borrowed, expected);
+            }
+
+            let frozen = frozen_output_from_image(1, Cow::Owned(base), Some(Cow::Owned(cursor))).unwrap();
+            let CursorDelta::Dense(dense) = &frozen.cursor_delta else { panic!("expected a dense cursor frame") };
+            assert_eq!(dense.as_ptr(), cursor_ptr);
+            assert_eq!(dense.capacity(), cursor_capacity);
+            let mut state = UiState::unbound(vec![frozen], false, 1);
+            if with_cursor {
+                let toggle = resolve_key_action(&state, KEY_H);
+                apply_key_action(&mut state, toggle);
+            }
+            let shown_with_cursor = !state.screenshot_cursor_hidden;
+            let frozen = state.frozen_outputs.pop().unwrap();
+            let mut pixels = vec![0; (cache.width * cache.height * 4) as usize];
+            draw_overlay(&mut pixels, &cache, info, &frozen, shown_with_cursor, Some(logical), 1, OVERLAY_BORDER_WHITE_BGRA);
+            for y in 0..cache.height as usize {
+                for x in 0..cache.width as usize {
+                    let source_x = x * width / cache.width as usize;
+                    let source_y = y * height / cache.height as usize;
+                    let offset = source_y * stride + source_x * 4;
+                    let mut want: [u8; 4] = expected[offset..offset + 4].try_into().unwrap();
+                    if !with_cursor || (source_x == 0 && source_y == 0) {
+                        want[3] = 255;
+                    }
+                    assert_eq!(pixel_at(&pixels, cache.width as usize, x, y), want);
+                }
+            }
+            assert_eq!(frozen.to_image(shown_with_cursor).data, expected);
+            let output = frozen.into_capture(shown_with_cursor);
+            assert_eq!(output.image.data, expected);
+            assert_eq!(output.image.data.as_ptr(), if with_cursor { cursor_ptr } else { base_ptr });
+        }
+    }
+
+    #[test]
+    fn cursor_patch_budget_counts_capacity_during_growth() {
+        let item_size = std::mem::size_of::<CursorPixel>();
+        let mut budget = 5 * item_size;
+        let mut first_row = Vec::<CursorPixel>::new();
+        push_with_cursor_budget(&mut first_row, (0, [0; 4]), &mut budget).unwrap();
+        assert_eq!(budget, item_size, "unused slots still consume the budget");
+        let mut second_row = Vec::<CursorPixel>::new();
+        push_with_cursor_budget(&mut second_row, (0, [0; 4]), &mut budget).unwrap();
+        assert_eq!(budget, 0);
+        assert!(push_with_cursor_budget(&mut second_row, (1, [0; 4]), &mut budget).is_none());
+        assert_eq!(first_row.capacity() + second_row.capacity(), 5);
+        assert_eq!(CursorDelta::sparse_budget(3840, 2160), 1024 * 1024);
     }
 
     /// The frame handed to the PNG compositor is the one that was displayed.
@@ -5433,29 +6425,114 @@ mod tests {
     fn the_capture_handed_to_the_compositor_matches_what_was_shown() {
         let info = OutputInfo {
             global_name: 7,
-            logical: LogicalRect { x: 0, y: 0, width: 4, height: 2 },
+            logical: LogicalRect { x: 0, y: 0, width: 32, height: 8 },
             scale: 1,
         };
-        let base = frozen_test_output(info, 4, 2, [10, 10, 10, 255]);
-        let mut cursor = frozen_test_output(info, 4, 2, [10, 10, 10, 255]);
+        let base = frozen_test_output(info, 32, 8, [10, 10, 10, 255]);
+        let mut cursor = frozen_test_output(info, 32, 8, [10, 10, 10, 255]);
         // One cursor pixel at (2,1).
-        cursor.data[(1 * 4 + 2) * 4..(1 * 4 + 2) * 4 + 4].copy_from_slice(&[250, 0, 0, 255]);
-        let delta = CursorDelta::between(&base, &cursor);
-        assert_eq!(delta.bounds, Some((2, 1, 1, 1)));
+        let offset = (32 + 2) * 4;
+        cursor.data[offset..offset + 4].copy_from_slice(&[250, 0, 0, 255]);
+        let delta = CursorDelta::between(&base.to_image(false), Cow::Owned(cursor.to_image(false)));
+        assert!(matches!(&delta, CursorDelta::Sparse(rows) if rows.len() == 1));
         let stored = FrozenOutput { cursor_delta: delta, ..base };
 
         // Without the cursor: the stored frame, byte for byte.
         let without = stored.to_image(false);
-        assert_eq!((without.width, without.height, without.stride), (4, 2, 16));
+        assert_eq!((without.width, without.height, without.stride), (32, 8, 128));
         assert_eq!(without.data, stored.data);
         // With the cursor: the patch applied, and only there.
         let with = stored.to_image(true);
         assert_eq!(
-            &with.data[(1 * 4 + 2) * 4..(1 * 4 + 2) * 4 + 4],
+            &with.data[offset..offset + 4],
             &[250, 0, 0, 255]
         );
         assert_eq!(&with.data[0..4], &[10, 10, 10, 255]);
         assert_eq!(with.data.len(), stored.data.len());
+    }
+
+    #[test]
+    fn frozen_capture_handoff_reuses_selected_buffers_and_applies_h_in_place() {
+        use std::os::unix::net::UnixStream;
+
+        let infos: Vec<_> = [41, 19, 27].into_iter().enumerate().map(|(index, global_name)| OutputInfo {
+            global_name,
+            logical: LogicalRect { x: index as i32 * 4, y: 0, width: 4, height: 2 },
+            scale: 1,
+        }).collect();
+        let viewport = picked_screen_viewport(&HashSet::from([41, 27]), infos.clone()).unwrap();
+        let (client, _peer) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+
+        for with_cursor in [false, true] {
+            let mut cursor_frames = Vec::new();
+            let mut base_frames = Vec::new();
+            let mut expected = Vec::new();
+            for info in &infos {
+                let mut base = frozen_test_output(*info, 32, 8, [10, 10, 10, 255]).to_image(false);
+                let mut cursor = base.clone();
+                cursor.data[4..8].copy_from_slice(&[250, 0, 0, 255]);
+                cursor.data[24..28].copy_from_slice(&[0, 0, 200, 255]);
+                let pixels = if with_cursor { cursor.data.clone() } else { base.data.clone() };
+                // Trailing allocation bytes are neither visible nor returned.
+                base.data.extend([111; 4]);
+                expected.push((info.global_name, base.data.as_ptr(), pixels));
+                base_frames.push((info.global_name, Cow::Owned(base)));
+                cursor_frames.push((info.global_name, Cow::Owned(cursor)));
+            }
+            base_frames.reverse(); // Pair by output ID, not by enumeration order.
+            let frozen = frozen_outputs_from_captures(cursor_frames, base_frames).unwrap();
+            for (output, (name, original, _)) in frozen.iter().zip(&expected) {
+                assert_eq!(output.info.global_name, *name);
+                assert_eq!(output.data.as_ptr(), *original);
+            }
+            let mut session = SelectionSession {
+                conn: conn.clone(),
+                event_queue: conn.new_event_queue(),
+                state: UiState::unbound(frozen, false, 1),
+            };
+            if with_cursor {
+                let toggle = resolve_key_action(&session.state, KEY_H);
+                apply_key_action(&mut session.state, toggle);
+            }
+            let old_captures = session.frozen_captures_for_output();
+            assert_eq!(old_captures.len(), 3);
+            let captures = session.take_frozen_captures(&viewport);
+            assert_eq!(captures.len(), 2);
+            assert!(session.state.frozen_outputs.is_empty());
+            assert!(session.take_frozen_captures(&viewport).is_empty());
+            for (capture, (name, original, pixels)) in captures.iter().zip([&expected[0], &expected[2]]) {
+                assert_eq!(capture.output_name, *name);
+                assert_eq!(capture.image.data.as_ptr(), *original);
+                assert_eq!(capture.image.data, *pixels);
+                let copied = old_captures.iter().find(|frame| frame.output_name == *name).unwrap();
+                assert_eq!(copied.image.data, capture.image.data);
+            }
+        }
+    }
+
+    #[test]
+    fn taking_owned_frames_preserves_pair_fallbacks_and_validation() {
+        let base = Image { width: 1, height: 1, stride: 4, format: Format::Argb8888, data: vec![1; 4] };
+        let cursor = Image { width: 2, height: 1, stride: 8, format: Format::Xrgb8888, data: vec![2; 8] };
+        let base_ptr = base.data.as_ptr();
+        let missing = cursor.clone();
+        let missing_ptr = missing.data.as_ptr();
+        let captures = vec![(1, Cow::Owned(cursor)), (2, Cow::Owned(missing))];
+        let without = vec![(1, Cow::Owned(base))];
+        let mut frames = frozen_outputs_from_captures(captures, without).unwrap().into_iter();
+        let mismatched = frames.next().unwrap().into_capture(true);
+        assert_eq!(mismatched.image.data.as_ptr(), base_ptr);
+        assert_eq!(mismatched.image.data, vec![1; 4]);
+        let missing = frames.next().unwrap().into_capture(false);
+        assert_eq!(missing.image.data.as_ptr(), missing_ptr);
+        assert_eq!(missing.image.data, vec![2; 8]);
+
+        let mut invalid = missing.image.clone();
+        invalid.data.pop();
+        let captures = vec![(2, Cow::Owned(invalid))];
+        let without = vec![(2, Cow::Borrowed(&missing.image))];
+        assert!(frozen_outputs_from_captures(captures, without).is_err());
     }
 
     #[test]

@@ -1,0 +1,8 @@
+layout {
+    gaps 52
+    default-column-width { fixed 660; }
+    focus-ring { off; }
+}
+animations { off; }
+hotkey-overlay { skip-at-startup; }
+xwayland-satellite { off; }

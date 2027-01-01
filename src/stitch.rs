@@ -16,7 +16,8 @@ mod fixed_bands;
 mod hash;
 #[cfg(any(test, feature = "stitch-legacy"))]
 mod motion;
-mod parallel;
+pub(crate) mod parallel;
+pub use parallel::with_thread_limit;
 mod perceptual;
 #[cfg(feature = "stitch-legacy")]
 mod placement;

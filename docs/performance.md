@@ -1,60 +1,244 @@
 # Performance
 
-How to measure the stitcher, what the numbers were before the 2026-10-24 pass,
-and which costs remain.
-
-Everything here is measured on the reference machine (niri 26.04, Ryzen, two
-1920x1080 outputs, `--release` with `lto = "thin"`, `codegen-units = 1`). Absolute
-numbers move with the CPU; the *ratios* and the *shape* of the profile are the
-durable part.
-
-## The tool
-
-`src/bin/stitch-bench.rs` is the measurement harness, and it is a permanent
-asset rather than a scratch probe. Two modes:
+## Measure a replay
 
 ```bash
-./target/release/stitch-bench --dir testdata/frames/real-long
-./target/release/stitch-bench --synthetic 1920x1080x60
-./target/release/stitch-bench --synthetic 1920x1080x60 --step 120
-./target/release/stitch-bench --synthetic 1280x720x30 --horizontal --no-preview
+./target/release/stitch-bench --dir testdata/frames/real-long --warmup 1 --runs 3
+./target/release/stitch-bench --synthetic 1280x720x60 --horizontal --no-preview
+./target/release/stitch-bench --synthetic 3600x1000x60 --overlay 3840x2160 \
+  --fps 30 --paced --raw-dedup --json
 ```
 
-It reports the three numbers that matter for a long capture, all of which the UI
-thread pays per frame:
+- `--dir` replays decoded PNGs with manifest geometry and direction hints.
+  `--synthetic WxHxN` scrolls a deterministic page by `--step` pixels per frame
+  (default 40); use `--horizontal` for sideways motion. Input preparation and
+  first-frame setup are outside the timed loop. `--warmup` adds untimed full
+  replays before `--runs` measured replays; each starts with fresh state.
+- `--no-preview` isolates stitching. The default also converts the canvas window
+  to a preview. `--overlay WxH` models a 1:1 output in pixels, adds output
+  margins to the preview geometry, and draws into two alternating buffers using
+  the live CPU renderer. All recorded rectangles must fit. Inputs with all offsets
+  zero are centered. The renderer repaints the old snapshot when the refusal
+  warning changes; on recovery `draw_ms` includes both that redraw and the new
+  snapshot. It assumes a buffer is available at every redraw. Give the selection
+  room to expose stitched content outside the hole; a full-output selection
+  does not exercise preview painting there. This is an offline renderer test:
+  it does not measure screencopy, Wayland commits or round-trips, compositor
+  work, or PNG export.
+- `--raw-dedup` enables the app's sampled pre-stitch gate. `raw-skip` frames
+  count toward total frame cost but never enter the push statistics. Keep it
+  off to isolate the matcher; include it for app-like replay, especially on a
+  recording with repeated frames. Keep the setting fixed within a comparison.
+- `--threads 1..4` caps each synchronous stage, including the caller (default
+  4). Fused conversion and descriptor creation, scoring, preview conversion,
+  and preview draw share this cap. Small stages can stay serial; available CPUs
+  and the work in each stage determine how many threads actually run. To apply
+  a chosen cap in the app, set `max_threads` in the screenshot configuration.
+  The benchmark ignores that file so host settings cannot change its workload.
+- `--fps` sets the budget (1–240, default 30). Unpaced runs start the next frame
+  immediately. `--paced` schedules starts at that rate, catches up if late,
+  and never drops input frames. `total_ms` is processing time without any sleep;
+  paced `completion_ms` also includes lateness relative to the scheduled start.
+  Run wall time includes pacing waits. Compare `over_budget` for processing and
+  `missed_deadlines` for paced delivery. Report FPS and synthetic step together:
+  their product is the nominal scroll speed in paced runs.
+- `--allocations` counts Rust allocation requests (calls and bytes) across the
+  whole frame in a separate untimed replay after timing. It excludes setup and
+  reporting. Byte and call maxima are independent. The later peak excludes
+  the first three accepted frames and any skips before them. Collect
+  allocations separately from the main timing comparison, with the same workload
+  and thread cap.
 
-| field | what it is |
-|---|---|
-| `push` | the whole `push_frame_with_offset` call |
-| `preview` | the overlay's window image (`image_from_stitched_window_reusing`) |
-| `allocations` | bytes and count allocated by one frame, worst and steady state |
+## Compare configurations
 
-`--synthetic WxHxN` builds a deterministic scrolling page cropped into `N`
-frames, so resolution scaling can be measured without a 4K capture. It is a
-*page*, not noise: a page that does not genuinely scroll makes the stitcher
-refuse, and the profile then measures the refusal path.
+```bash
+uv run --no-project python tools/bench-compare.py ./target/release/stitch-bench --threads 1 2 3 4 \
+  --warmup 1 --runs 8 --save-json compare.json -- --dir testdata/frames/real-long
+```
 
-`--step PIXELS` is how far the page moves between frames (default 40). It is the
-one input that decides how much *new canvas* a frame writes, and therefore the
-allocation figure:
+Pass two compatible binaries (baseline first) to compare versions at the same
+thread caps. The runner executes one process at a time and rotates the starting
+configuration each round. It warms up every configuration in separate processes
+and excludes those runs from the summary. Use whole rotations for a balanced
+measured order. Keep the machine, CPU affinity and power policy, release flags
+and features, input, and replay options fixed except for the variable under
+test. Avoid concurrent builds or replays.
+Repeat on synthetic vertical and horizontal scrolls and an unchanged real corpus
+with pauses or edits; report unpaced throughput and paced latency separately.
+Keep raw JSON. Summarize mean, p95 and p99 processing time and CPU per frame
+using medians, median absolute deviations, and paired changes across rounds.
+Inspect `push`, `preview`, and `draw` separately to attribute a change in total time.
 
-| step | push | steady-state allocation |
-|---|---|---|
-| 40 (default, 1 200 px/s at 30 fps) | 5.0 ms | 0.9 MB |
-| 120 (a wheel notch per frame) | 5.5 ms | 9.4 MB |
-| 456 (`real-scroll`'s median delta) | 7.4 ms | 14.7 MB |
+Stage distributions use only frames which entered that stage. For example, on
+`real-5-4k` the raw gate skipped 730 of 812 post-initialization frames, and 77
+were accepted. Averaging over pushes alone would hide most of the input. Adding
+stage percentiles would also mix different frames. Use each frame's measured
+`total_ms` for the latency distribution and the sum of all thread CPU time
+divided by the number of input frames for CPU cost. Separate bursts of geometry
+edits from steady scrolling by frame index. For a recording shorter than 100
+measured frames the nearest-rank p99 is the maximum; collect longer recordings
+before drawing conclusions about rare stalls.
 
-The allocation growth is the canvas itself — new rows plus the packed form of
-tiles that just went cold — which is retained, not churn, and is bounded by the
-content captured. `canvas-raw-tiles` (no packing) measures 1.6 MB / 5.2 MB at the
-same two steps with the same CPU, so the difference is storage, not work. Read
-the `0.9 MB` figure as "per-frame churn at a slow scroll", not as a general claim.
+The runner rejects any change in frame count, order, outcome or x/y delta,
+including during warmup. Add `--check-pixels` after `--` for a separate
+correctness pass: it also compares dimensions and a 64-bit FNV-1a checksum of
+the final BGRA pixels including alpha. The full conversion happens after the
+timers and memory report; it can affect the next run's process high-water mark.
+This checks equivalent placement work; use
+`replay-frames` or `verify-corpora` separately to check correctness. If deliberately
+changing the duplicate gate, verify skip decisions and accepted placements
+before interpreting timing differences.
 
-`--no-preview` isolates the stitcher from the preview conversion.
+**Resource boundaries.** Process CPU time sums user and system time across all
+benchmark threads; main-thread CPU time covers only the caller. CPU, fault and
+context-switch deltas cover the replay loop. Peak RSS is the process high-water
+mark through that run, including decoded inputs and earlier runs or warmups.
+The final canvas footprint is a separate measure. Optional RAPL joules come
+from Linux powercap or the `perf` package event over the replay interval, including
+paced idle time and other activity on those packages. They are neither process
+energy nor whole-system energy. Compare like-for-like pacing and frame counts
+on an idle host, report joules per frame with run duration, and mark unavailable
+or ambiguous counter readings as missing.
 
-The oracle is deliberately absent. `replay-frames` answers "is the placement
-correct"; this answers "what does it cost", and the exhaustive search would cost
-orders of magnitude more than the thing being measured.
+### Package energy
+
+By default `stitch-bench` tries to read package counters directly. If this
+fails, timing continues; the run reports `package_joules: null` and an
+`energy_unavailable` explanation. Direct readings are discarded when an
+unobserved counter wrap cannot be ruled out. For a required measurement use
+`--perf-energy` if the user can open system-wide events. On hosts where the
+fixed collector is authorized via non-interactive sudo, use:
+
+```sh
+uv run --no-project python tools/bench-compare.py target/release/stitch-bench \
+  --threads 4 3 --warmup 1 --runs 8 --save-json energy.json -- \
+  --synthetic 1920x1080x60 --overlay 3840x2160 --fps 60 --paced --raw-dedup --sudo-perf-energy
+```
+
+Only the last flag invokes `/usr/bin/sudo -n /usr/bin/perf stat` with fixed
+arguments for `power/energy-pkg/`. The benchmark continues as the invoking
+user. Neither flag changes system permissions. No input paths or benchmark
+arguments are passed to the collector. It starts disabled and acknowledges
+enable and disable around the measured loop. Startup, shutdown and parsing
+are outside the timers. The collector has a five-minute safety timeout; keep
+each replay shorter. A missing or invalid required reading fails the run.
+The comparison tool checks energy sources and reports joules per frame,
+including paced idle intervals. Prefer longer runs over tiny bursts because
+the energy interval also contains control-channel latency. The `screenshot`
+application never runs these tools.
+
+**Follow-up measurement on the i5-1135G7.** Eight alternating pairs after a
+warmup pair with `--sudo-perf-energy --raw-dedup`, default 40 px step, one
+process at a time. 1080p inputs used `--overlay 3840x2160`; 4K used the default
+preview without overlay drawing. Positive paired reduction favors cap 3.
+
+| Input | Median wall seconds, 4 / 3 | Package J/frame, 4 / 3 | Paired reduction ± MAD |
+|---|---:|---:|---:|
+| 1920×1080×46 at 30 fps | 1.475 / 1.475 | 0.2644 / 0.2659 | −0.3% ± 21.0 pp |
+| 1920×1080×60 at 60 fps | 0.974 / 0.975 | 0.1492 / 0.1607 | −3.9% ± 10.9 pp |
+| 3840×2160×48 unpaced | 0.623 / 0.629 | 0.2994 / 0.2866 | +4.6% ± 1.5 pp |
+
+At 4K the cap of three reduced package energy with a mean time of 13.37 ms
+per input frame versus 13.24 ms at four. Of 376 frames per cap, four at cap
+3 and one at cap 4 exceeded 33.3 ms, all on the first measured frame. Both
+caps met all 360 and 472 deadlines in the two paced workloads. Their energy
+differences were smaller than the paired variation; the 4K result cannot be
+generalized to either paced case or to other CPUs.
+
+## Thread limits and scheduling (2027-01-01)
+
+Intel i5-1135G7, four physical cores and eight logical CPUs, Linux `powersave`
+governor, default Rust release flags, no concurrent builds or other replays.
+All comparisons used the same upgraded benchmark. The control preserved the
+previous four scoped-spawn paths. The candidate used the caller for one slice,
+wrote scores directly in position order, and sized preview work from the visible
+area. The exploratory thread and pool comparisons below preceded the separate
+optimization for partly covered rows. These initial tests measured CPU work;
+the [separate energy runs](#package-energy) used the authorized collector.
+
+### Scaling on this CPU
+
+Each cell gives **elapsed / process CPU milliseconds per input frame**. Medians
+of four complete rounds after one warmup, rotating the four limits. The column
+headings are limits. For example, conversion of 1280×720 can use at most three
+threads at 250,000 pixels per thread; preview expansion can still use four as
+the visible window grows. Duplicates, when present, stay in the denominator.
+
+| Input | 1 | 2 | 3 | 4 |
+|---|---:|---:|---:|---:|
+| 1280×720, 1080p output | 2.91 / 2.87 | 2.19 / 3.39 | 1.92 / 3.93 | 1.94 / 4.34 |
+| 1920×1080, 4K output | 6.91 / 6.82 | 5.43 / 8.69 | 4.93 / 10.48 | 4.77 / 12.25 |
+| 3840×2160, conversion only after push | 20.93 / 20.70 | 14.59 / 24.05 | 13.32 / 29.33 | 13.63 / 36.81 |
+| `real-long`, 1080p output | 3.50 / 3.48 | 2.99 / 3.94 | 2.94 / 4.23 | 2.93 / 4.24 |
+| 1280×720, 1080p output, paced 30 fps | 7.19 / 7.11 | 4.87 / 7.49 | 4.00 / 7.80 | 4.58 / 9.32 |
+
+Inputs used `--raw-dedup`, the default 40 px step, and `--overlay` except for
+the full 4K capture. Unpaced synthetic runs used 60 frames (30 at 4K); paced
+30 fps used 24. The 4K result illustrates the trade-off: going from one to
+three threads substantially shortened processing. Adding the fourth consumed
+more CPU time with little latency benefit here. This does not establish an
+optimal cap for CPUs with different memory bandwidth or core topology.
+
+### Persistent pool experiment
+
+A temporary build reused a lazy `rayon-core` 1.13.0 pool with three workers
+and `in_place_scope`. The caller did the same first slice in each variant.
+With a cap of four, paired median elapsed-time improvements over scoped
+workers were +12.1% at 1920×1080, −5.9% at 1280×720, −6.9% at 3840×2160,
+and −1.8% on `real-long` (six pairs, four at 4K). At 30 fps, the paired
+change was −2.2% with 11.9 percentage points of median absolute deviation.
+At 60 fps, 1920×1080×36 on a 4K output gave +16.0% with 16.1 points of
+deviation over four pairs. The mixed results and variation in the paced tests
+do not justify adding the pool dependency to the application.
+
+### Final comparison with the previous scheduling policy
+
+On `real-5-4k`, changing thread scheduling alone increased elapsed time by
+6.0% in the first four pairs. The expensive frames followed selection edits.
+For those frames the window converter now clears uncovered rows and expands
+only the intersecting RGB spans. Comparing just that change over another four
+pairs reduced preview conversion from 2.29 to 1.59 ms per preview and total
+time by 7.1% per input frame. A scalar pixel oracle checks gaps, clipped spans,
+reused buffers and truncated RGB rows.
+
+The final comparison below uses a cap of four. Both versions used the same
+replay code, including the same raw gate, output geometry, double buffering,
+and warning redraws. One warmup pair preceded each case. The mean and p95
+columns are medians of the respective per-run statistics in milliseconds.
+The last column gives the median paired reduction in mean processing time
+and its median absolute deviation in percentage points. A negative reduction
+indicates a slowdown. Short runs include initial buffer growth.
+
+| Input | Pairs | Mean before → after | p95 before → after | Paired reduction |
+|---|---:|---:|---:|---:|
+| `real-5-4k`, 4K output | 6 | 0.767 → 0.691 | 7.16 → 6.25 | 10.2% ± 1.4 |
+| `real-long`, 1080p output | 6 | 3.06 → 2.91 | 5.68 → 5.65 | 5.1% ± 0.6 |
+| `real-1`, 1080p output | 6 | 0.295 → 0.276 | 1.59 → 1.49 | 6.4% ± 4.0 |
+| 1280×720×60, 1080p output | 8 | 2.07 → 1.94 | 2.86 → 2.74 | 5.7% ± 0.7 |
+| 1920×1080×60, 4K output | 8 | 4.72 → 4.41 | 6.30 → 5.72 | 5.8% ± 3.1 |
+| 3840×2160×30, no overlay draw | 6 | 13.00 → 13.18 | 14.04 → 14.68 | −2.4% ± 0.9 |
+| 1280×720×24 on 1080p, paced 30 fps | 6 | 4.57 → 3.99 | 5.34 → 4.86 | 12.2% ± 2.3 |
+| 1920×1080×36 on 4K, paced 60 fps | 6 | 9.03 → 8.96 | 10.60 → 10.41 | 1.8% ± 2.5 |
+| Horizontal 1280×720×30, push only | 6 | 2.62 → 2.60 | 3.35 → 3.37 | 1.5% ± 1.0 |
+
+Only the horizontal case omits `--raw-dedup`. The full 4K case exceeded
+33.3 ms on two of 174 measured frames, both the first push after setup. At
+60 fps the candidate missed 3 of 210 scheduled completions, all in one run;
+two frames themselves exceeded 16.7 ms. The control had no misses. Neither
+version missed a 30 fps deadline in the paced test. Frame outcomes and deltas
+matched throughout. A separate pass on all 11 corpora without the raw gate
+matched dimensions and final pixel checksums; `verify-corpora --jobs 2`
+matched its existing baselines, including the known fractional-scale flags.
+
+**Choosing a cap.** Eight additional pairs compared limits 4 and 3 on the
+final build. At `3840x2160x48 --raw-dedup`, the mean changed from 12.76 to
+12.86 ms and process CPU from 34.81 to 28.49 ms/frame (18.3% less). At
+`1920x1080x60 --overlay 3840x2160 --raw-dedup --paced --fps 60`, the mean
+changed from 7.32 to 6.44 ms and process CPU from 18.29 to 13.70 ms/frame;
+both met 472 of 472 deadlines. The CPU-saving choice on this machine is
+`max_threads = 3`. The default remains 4 until the trade-off is measured
+on more CPUs. A main-thread CPU increase is expected when it processes part
+of a frame instead of sleeping through the entire parallel pass.
 
 ## Profiling
 
@@ -68,7 +252,13 @@ sudo perf report -i perf.data --stdio --no-children -f | head -20
 which caller is responsible. Symbols require the debug-info build — a plain
 `--release` build profiles as one anonymous blob.
 
-## Before and after
+## Before and after (historical)
+
+The measurements below are historical. Their machines, builds and timing
+boundaries vary; use the replay procedure above for current comparisons.
+
+In the original October pass, the reference machine used niri 26.04, a Ryzen
+CPU, two 1920x1080 outputs and a release build with thin LTO and one codegen unit.
 
 `1920x1080`, synthetic scrolling page, 30 fps budget = 33.3 ms.
 
@@ -97,6 +287,17 @@ Real corpora:
 | `real-long` | 2.51 ms | 2.95 ms (9%) |
 | `real-scroll` | 3.23 ms | 3.72 ms (11%) |
 | `lowcontrast-2b` | 0.26 ms | 0.34 ms (1%) |
+
+The same historical harness also showed how fresh canvas content affects cost:
+
+| step | push | steady-state allocation |
+|---|---|---|
+| 40 (default, 1 200 px/s at 30 fps) | 5.0 ms | 0.9 MB |
+| 120 (a wheel notch per frame) | 5.5 ms | 9.4 MB |
+| 456 (`real-scroll`'s median delta) | 7.4 ms | 14.7 MB |
+
+The allocation growth included retained canvas rows and packed tiles. With
+`canvas-raw-tiles`, the historical 40 and 120 px cases measured 1.6 MB and 5.2 MB.
 
 ## What was wrong, and why
 
@@ -700,13 +901,106 @@ after the upgrade decodes to **21 983 584 bytes with zero differing bytes**. A
 PNG file is not byte-identical (the compressor changed) — the *pixels* are, which
 is the property that matters.
 
+## Capture and export measurements (2027-01-01)
+
+This comparison preceded the merge of `1711358`. Both binaries here use the
+0.2.2 engine. The small-surface measurements below use a separate 0.2.3 pair.
+
+These measurements use official niri 26.12 running as an isolated nested
+compositor with software rendering and one 3840×2160 output. They compare
+`cargo build --release --locked` from the pre-review working tree (snapshot
+`bb989a241`) with the updated default build. The old and new binaries ran
+alternately, on the same desktop, with two static terminal windows. Peak RSS
+is `/usr/bin/time`'s maximum resident set size for the screenshot process,
+including mapped pages it touched. It excludes the compositor's memory.
+Confirmation time runs from the injected key/release until process exit. It
+includes input dispatch, clipboard setup and PNG encoding. It does not measure
+how long the overlay remains visible.
+
+Medians of seven pairs per case, with the first binary alternating between
+pairs. Each of the 28 pairs produced byte-identical PNGs; pasting `image/png`
+also returned the bytes of the corresponding file.
+
+| Scenario (output pixels) | Peak RSS before → after, MiB | Confirmation to exit before → after, ms |
+|---|---:|---:|
+| Whole screen, 3840×2160 | 130.4 → 68.1 | 72.7 → 81.6 |
+| Drag, 161×121 | 130.4 → 99.6 | 76.7 → 83.4 |
+| Two windows, 3244×2120 | 68.3 → 58.5 | 249.3 → 215.2 |
+| Long mode, static content, 3719×2079 | 229.6 → 201.8 | 96.3 → 90.0 |
+
+The two normal-mode timings increased in this run despite lower CPU usage.
+Wall time varied substantially: full-screen runs ranged from 65.5–103.3 ms
+before and 68.0–97.0 ms after. Feature-test builds overlapped the later long
+captures. The memory reductions are clearer than the timing differences.
+The long case moves the pointer twice after selecting to trigger damage in
+the old build. It measures the cost of a large viewport, not continuous
+scrolling or a long document. Separate tests confirmed that the new build also
+gets its first frame with no further desktop activity.
+
+The normal path now transfers selected pixel buffers, reuses a whole screen
+directly, and converts the final image in place. A sparse cursor patch cannot
+exceed the smaller of 1 MiB and half a frame. For rapidly changing content the
+session keeps the original pair instead. The window picker tracks the painted
+areas of each buffer; with two selected windows its median live RSS before
+confirmation went from 68.4 to 40.4 MiB in three runs. Direct Wayland capture
+also eliminates per-window PNG encoding, disk writes and decoding. Long capture
+keeps only the same 8×8 grid of BGR samples between frame comparisons, or
+388,800 bytes at 4K versus 33,177,600 bytes for an entire raw frame. The raw
+image still reaches the stitcher at full resolution.
+
+No matcher or canvas code changed. Three `stitch-bench --synthetic 1920x1080x60`
+runs per build produced median mean push times of 2.23 and 2.19 ms and preview
+times of 1.06 and 1.00 ms. Both accepted all 59 steps and allocated 0.94 MB per
+steady-state frame. These small timing differences are within run-to-run
+variation. All 11 `verify-corpora` results matched their checked-in baselines.
+
+## Window picker surfaces on 0.2.3 (2027-01-01)
+
+After merging `1711358`, the comparison was repeated with the local window
+picker changes on top of that commit. The control used the full-output picker
+before the surface and config changes. Both binaries used locked release builds,
+the same 3840×2160 nested niri 26.12 desktop, software rendering, animations off,
+two solid terminal windows, a 6 px outline, and a hidden terminal caret. The
+order was alternated over five pairs. In each run, launch `--window`, wait for
+the overlay to settle, click both badges, then confirm with `P`. The PNG files
+matched byte for byte across each pair and the clipboard matched the PNG.
+
+| Picker phase | Full-output median RSS | Compact median RSS |
+|---|---:|---:|
+| Before clicking | 23.3 MiB | 6.1 MiB |
+| Both windows selected, before confirmation | 40.4 MiB | 6.1 MiB |
+
+These are `/proc/PID/status` `VmRSS` samples of the screenshot process while
+choosing windows. They exclude the compositor, GPU memory, and the cost of
+capturing and encoding the final 3244×2120 image. `W` from normal mode still
+needs the initial full-resolution freeze. Compact rendering releases those
+buffers when the transparent parent replaces the frozen image.
+
+In a separate `WAYLAND_DEBUG=1` run, the original picker created two
+3840×2160 ARGB buffers. The compact picker created a 1×1 parent, two 90×90
+badges, two 1634×6 and two 6×2120 strips. That is 244,996 bytes of active pixel
+storage versus 66,355,200 bytes, before allocator rounding or outstanding
+replacements. Toggling a badge reported 90×90 buffer damage instead of
+3840×2160. A 160-click run at 1280×800 kept the same six client file descriptors.
+One additional 4K run with ten visible 300×2120 windows measured 6.1 MiB
+both before and after selecting all ten. The final PNG measured 3000×2120.
+This is a check of the picker working set; selecting more windows does increase
+the storage needed later to capture their images and assemble the output.
+
+The 0.2.3 stitcher and benchmark sources match the remote tree. Three runs per
+build gave median mean push times of 2.10 → 2.12 ms for `--synthetic 1920x1080x60`
+and 2.52 → 2.50 ms for `--synthetic 1280x720x30 --horizontal --no-preview`.
+All runs accepted 59 vertical or 29 horizontal steps. Neither difference is
+evidence of a matcher speed change.
+
 ## Verification discipline
 
 A performance change is only accepted when all of these hold:
 
-* `cargo test` green in all four feature combinations — `default`,
-  `stitch-legacy`, `trace-logs`, `canvas-raw-tiles`. `stitch-legacy` matters
+* `cargo test` green in the default build and with each of `stitch-legacy`,
+  `trace-logs`, `canvas-raw-tiles`, `window-ipc-capture` and `window-full-overlay`. `stitch-legacy` matters
   because several of these changes touch code that build still compiles.
-* all 11 corpora unchanged against the executable table in `src/bin/verify-corpora.rs`.
+* all 11 corpora match the executable baseline table in
+  `src/bin/verify-corpora.rs`, including the known fractional-scale exceptions.
 * `stitch-bench` measured three times, same machine, median reported.
 * no probe left behind: `grep -rn 'PROBE\|probe!' src/` must be empty.

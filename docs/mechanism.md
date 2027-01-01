@@ -14,7 +14,8 @@ design and measurements).
 
 ## 0. The shape of the program
 
-Two processes, three threads (four while saving), four coordinate spaces.
+The foreground process handles interaction and capture. A detached clipboard
+provider stays alive after the command returns.
 
 ```
 main thread ──┬─ cli::parse ── config::load
@@ -22,19 +23,43 @@ main thread ──┬─ cli::parse ── config::load
               ├─ [normal] screencopy::capture_outputs ×2  (with / without cursor)
               │           selection::SelectionSession     (layer-shell overlays)
               │           selection_session.close()       (UI gone from here on)
-              │           + encode thread: composite + image::write_png
+              │           + encode thread: composite + image::write_png_owned
               │           + clipboard::serve_path_detached (in parallel, then join)
+              │
+              ├─ [window] niri::NiriIpc (layout, appearance, navigation)
+              │           selection::SelectionSession (picker and focus outline)
+              │           session.close() → window_capture::capture_windows
+              │           image::compose_windows → image::write_png_owned
+              │           clipboard::serve_path_detached
               │
               └─ [long]   selection::SelectionSession
                           + LongCaptureWorker thread ── screencopy::CaptureSession
                             (own Wayland connection, own event queue)
                           + stitcher (main thread)
                           + selection_session.close()      (UI gone from here on)
-                          + encode thread: image::write_png
+                          + encode thread: image::write_png_owned
                           + clipboard::serve_path_detached (in parallel, then join)
 
-detached `screenshot --clipboard-provider`   (third process, outlives the run)
+on success → cli::write_capture_result (saved, e or p followed by the path)
 ```
+
+The command reads the screenshot configuration once. Each selection session
+receives the same physical key map, including a new freeze after leaving the
+window picker. The mode decides whether the mapped command can run. Only the
+window picker opens the niri KDL file: the CLI path wins over `niri_config`,
+which takes precedence over discovery.
+
+Long capture keeps the Wayland handshake and frame order on their existing
+threads. Within a frame the RGB conversion, candidate scoring, snapshot
+conversion and preview draw each split independent slices when there is
+enough work. The calling thread handles the first slice. Each stage joins
+before the next starts. `app::preview::snapshot` and `LivePaint::draw` are
+also used by the offline benchmark with an explicit output size.
+`max_threads` limits the four image-processing stages independently of the
+Wayland worker and the export thread. During conversion a partially covered
+row is cleared first, then each captured span is clipped to the window and
+expanded from RGB to BGRA in one pass. Uncovered gaps remain transparent even
+after the snapshot allocation has been reused.
 
 The three **coordinate spaces** are the single most common source of bugs here,
 so they are named up front and used consistently below:
@@ -62,30 +87,147 @@ capture_outputs_with_cursor()?      // overlay_cursor = 1
 capture_outputs_without_cursor()?   // overlay_cursor = 0
 ```
 
+### Output orientation
+
+The compositor accepts a region in output-local logical coordinates. A
+rotated output can return the region in a native buffer with width and height
+exchanged. The client keeps that native format, size and stride for SHM
+allocation and reuse. Before passing a frame to any other module it applies
+the frame's `YInvert` to the raw rows and the selected output's
+`wl_output.geometry.transform` to the raster. The two operations are combined
+in `screencopy/orientation.rs`. The overlay uses the same axis swap when it
+gets pixel density from a current mode. The compositor's xdg logical size
+remains authoritative. No output transform is applied to a window capture.
+
+On [niri 26.12](https://github.com/YaLTeR/niri/blob/v26.12/src/protocols/screencopy.rs#L325-L434)
+the server already transforms the requested region back to native axes.
+Transforming that request in the client would select another part of the
+screen. In particular a nested `Flipped180` output needs a row reversal even
+when `flags=0`; a simultaneous `YInvert` cancels that reversal. The same
+normalization runs before computing cursor differences, cropping, or comparing
+and placing scrolling frames. A change of transform during a capture session
+invalidates its coordinate system even if width and height are unchanged.
+
+### Frozen capture
+
 Each capture opens its own connection (`screencopy::capture_output`), binds the
 registry, requests `zwlr_screencopy_frame_v1.capture_output` on exactly one
-`wl_output`, and blocks until `Ready`. Two captures are needed because the user
+`wl_output`, and blocks until `Ready`. One-shot captures read the shared file
+directly into their final pixel vector; only the long capture session keeps a
+reusable client mapping. Two captures are needed because the user
 may press `H` at any moment to choose whether the cursor appears in the output —
 and the choice must not require re-capturing a screen that has since changed.
 
-The two frames differ only where the compositor drew the cursor. Measured on
+On a static screen the two frames usually differ only under the cursor. Measured on
 1920x1080: **1 440–2 706 pixels of 2 073 600 (0.07–0.13%)**, and exactly zero on
 an output the pointer is not on. So the session stores **one** frame plus a
 sparse patch:
 
 ```
 FrozenOutput { data: Vec<u8>,          // the without-cursor capture, whole
-               cursor_delta: CursorDelta }  // (row, [(x, [u8;4])]) sorted by x
+               cursor_delta: CursorDelta }  // sparse rows or original cursor frame
 ```
 
 *Invariants.* `CursorDelta::between` refuses when the two frames disagree on
 geometry and returns `EMPTY` — a missing cursor is a much smaller failure than a
 wrong picture. It records **every** differing pixel rather than assuming "only
 the cursor", so a caret that blinked between the two captures survives into the
-output.
+output. Identical rows are skipped. When the sparse patch would exceed half
+the visible frame or 1 MiB, whichever comes first, its temporary vectors are
+discarded and the original with-cursor buffer is kept instead.
 
-After the session is built, `app` drops both full-frame sets immediately. They
-were 33 MB of dead weight during the drag.
+`with_owned_frozen_pair` transfers the original pixel buffers into the session.
+The short-lived cursor images are consumed while building the delta, before
+the UI allocates its overlay buffers.
+
+### Picking whole screens
+
+After `S`, normal overlays paint numbered circles on top of the frozen view, in the
+same order as the numeric keys. A click toggles that Wayland output; dragging
+from a circle is still a region drag. `Enter` builds a viewport using only the
+selected Wayland outputs, so an unselected screen between two picks does not
+enter the result. The same frozen frames are used by `1`–`9` for one screen or
+`0` for the whole desktop, both immediately even after `S`.
+The badges are UI pixels only and share the window badges' antialiased painter.
+`selection/badge.rs` stores W, the check mark and digits as normalized stroke
+paths. Rust evaluates stroke and circle coverage at the target buffer's pixel
+density on the CPU. No bitmap asset, SVG parser or GPU context is needed. The
+compositor combines the resulting ARGB buffers with the rest of the desktop.
+
+### Window capture (`W`)
+
+The session drops its frozen frames when entering window mode; returning to
+normal mode freezes the current desktop. `--window` skips the initial freeze.
+A live Wayland overlay draws a
+translucent circle on each visible window tile. Its pointer input region covers
+only the circles. niri layout events trigger refreshes of their output-local
+positions, and picks are keyed by window ID, independent of what is on screen.
+Arrow key actions are sent through IPC in input order, including navigation
+queued in the same Wayland dispatch as confirmation.
+During an interactive move niri temporarily removes the dragged window from its
+workspace. The picker hides its badge and input region and leaves the focus
+outline to niri. `PickerMotion` tracks placement by window ID and schedules a
+refresh after positions settle, even if no more IPC events arrive. The selected
+IDs are independent of the visible badges. Full redraws, including changes in
+fractional scale, use the window painter whenever the picker is active.
+With `wl_subcompositor` and `wp_viewporter`, a transparent one-pixel buffer
+maps to the full layer surface. This parent receives keyboard input and the
+circle-shaped pointer regions. Synchronized child surfaces draw the badges
+and the visible strips of the focus outline. Their input regions are empty.
+Each strip uses coordinates from the whole output so clipping a corner or
+splitting a gradient does not restart the gradient in each child.
+The compositor rounds child positions to physical pixels. The badge renderer
+uses floored edges. A transparent leading margin on a child accommodates that
+difference without moving the circle or enlarging its hit target. Changing one
+check mark replaces just that child's immutable buffer. Old buffers are retired
+after the parent commit. A readable socket may only contain `delete_id` and
+other internal traffic; `WouldBlock` after consuming those messages is safe.
+
+The full-output renderer remains available for compositors without the
+required globals and via the `window-full-overlay` build feature. It tracks
+the previous badge rectangles and highlight strips separately per buffer.
+When switching from a frozen overlay, each reused buffer needs a full clear
+once, even if `H` invalidated it. This path reports full surface damage since
+the last visible buffer may differ from the one being recycled.
+The picker receives keyboard focus, so niri draws the inactive outline. The
+picker redraws the visible active decorations using niri's KDL colors, gradient
+angles, widths and rounded geometry in the output's native buffer. It follows
+IPC's settled tile positions and cannot draw behind the window surface.
+
+The window picker and `capture_corners` share one appearance for the session.
+`ConfigLoaded` reports the result of niri's last load when the event stream
+opens and after subsequent reloads. A failed reload retains the last usable
+style; an unknown initial style leaves the badges interactive and skips the
+extra decoration and PNG corner mask. Niri 26.12 does not send the active
+file path with the event. Use `--niri-config PATH` when discovery cannot
+identify the file. Normal and long capture do not read niri's theme.
+
+`Enter`, `E` or `P` queries the current layout of the chosen windows, including
+those on other workspaces. After closing the overlay, `app` verifies that the
+plan includes every selected ID before capturing any pixels. Niri exposes its
+IPC window IDs as decimal identifiers in `ext_foreign_toplevel_list_v1`.
+`wayland::window_capture` uses those handles with the foreign-toplevel image
+source and `ext_image_copy_capture_manager_v1` to copy one ARGB buffer at a time.
+After `ready`, the pixels are converted to straight alpha for PNG. A missing
+window, failed frame or timeout fails the batch. The default build never
+publishes individual windows to the clipboard. The separate build feature
+`window-ipc-capture` retains the IPC `ScreenshotWindow` route for comparison;
+it waits for the matching `ScreenshotCaptured` path and has the side effect of
+publishing each window to the clipboard.
+An empty selection uses the focused workspace's `active_window_id`, which
+remains available even when the window does not have keyboard focus. For a
+window with `clip-to-geometry` enabled and at least one configured nonzero
+radius, the image module applies an alpha mask to the confirmed window body.
+Both the ring and the mask use the fraction of each buffer pixel covered by
+the configured arc. Zero-radius corners stay square and existing window alpha
+is preserved wherever the mask does not clip it.
+For every multi-window collage, the image module finds each reported window
+body in its captured pixels and removes outside margins when their alpha shows they
+are only shadow. A single monitor needs no resizing. Across monitors, niri's
+logical output rectangles determine horizontal and vertical cuts. The image
+module normalizes density using niri's output scale and packs the images
+edge to edge. Differently sized content keeps its relative size. The app writes
+one final PNG and offers that path through its clipboard provider.
 
 ---
 
@@ -104,15 +246,15 @@ Two facts drive most of the code here:
 1. **A layer surface needs a buffer before it receives input.** Until the
    surface has been committed with a buffer the compositor will not map it, so
    no `wl_pointer.enter` arrives. There is no way to "wait for a selection
-   rectangle and then allocate": the overlay must own a full-surface buffer from
-   the start. (Measured: clearing the buffers mid-session stops pointer input.)
+   rectangle and then allocate": the overlay needs a mapped surface from the
+   start. A viewport can stretch a transparent pixel for the window picker.
 2. **A buffer must not be attached before the first `configure`.** The logical
    size comes from `ZwlrLayerSurfaceV1::Configure`; `wp_fractional_scale_v1`
    arrives on the surface's own first commit and can be dispatched *earlier*.
    So `refresh_overlay_surface` records `preferred_scale` and returns early
    until `configured` is set.
 
-`OVERLAY_BUFFER_COUNT = 2` — one on screen, one committed and awaiting display.
+For full-output rendering `OVERLAY_BUFFER_COUNT = 2` — one on screen, one committed and awaiting display.
 The overlay commits **only when its content changes** (`live_state_seq` +
 `last_selected` on each buffer), so the commit loop is not a frame stream and
 does not need the third buffer that a continuous renderer would. Measured on
@@ -124,7 +266,7 @@ output's current mode (the grid the compositor scans out), and
 `preferred_scale × logical` in 120ths. Without `wp_viewporter` a buffer larger
 than the surface cannot be mapped back, so the logical size wins.
 
-### The two render paths
+### Full-output rendering for normal and long capture
 
 An overlay is on exactly one of them at a time:
 
@@ -201,7 +343,7 @@ frame. Edits also `drop_invalid_pending`, which is what lets the dim edge follow
 the box when the user shrinks — keeping the pending region would hold the hole at
 the widest point of the drag.
 
-**Edit mode (`E`)** turns the finished rectangle into a draggable box:
+**Edit mode (`C`)** turns the finished rectangle into a draggable box:
 `hit_test_edge` with an 8 px snap range picks one of four edges, the interior
 moves the whole box (`apply_box_move`, pointer offset preserved). In long mode
 edit mode also **grabs pointer input** (`set_input_region(None)`), which stops
@@ -283,8 +425,8 @@ worker                                   UI thread
   │                                          · render_live_overlays(Some(out))
   │                                          · roundtrip()  ← orders requests
   │                                          · return rect
-  │  ◀────── ack: Capture(region) | Skip
-  │  capture_region_frame_without_cursor(region, wait_for_damage=true)
+  │  ◀────── ack: Capture { region, wait_for_damage } | Skip
+  │  capture_region_frame_without_cursor(region, wait_for_damage, ...)
   │  Frame { image, region }  ────────────▶
   │                                        complete_capture():
   │                                          · invalidate_changed_capture()
@@ -303,10 +445,17 @@ render.
 the worker sleeps 8 ms and starts a new attempt rather than capturing stale
 geometry.
 
-`wait_for_damage = true` uses `copy_with_damage`, so a static screen produces no
-frame at all rather than the same frame at `--fps`. The capture loop polls with a
+The first capture of a viewport uses `copy`, including after a geometry change.
+Once a valid frame for the same region has reached the UI, `copy_with_damage`
+waits for changes on a static screen. The capture loop polls with a
 bounded 20 ms wait so `stop` is observed promptly: a static screen must not make
 the worker unjoinable.
+
+The UI checks invalidation before updating `RawFrameDedup`. It remembers the
+region, dimensions, stride and the BGR values at every eighth row and column.
+At 3840×2160 these samples use 388,800 bytes. Skipped frames leave the reference
+unchanged. The stitcher still receives the complete frame, which the UI releases
+immediately after the push, before converting the preview.
 
 Frame rate is `--fps` (default 30, range 1–240) or the `max_fps` setting.
 Refusals do **not** stop capture — recovery depends on noticing that content
@@ -488,14 +637,14 @@ skipped, leaving the dim mask visible beneath.
 ## 8. Finish: assembling and writing
 
 ```
-Enter/Space ─▶ long_finish_requested ─▶ loop breaks
+Enter/Space/E/P ─▶ long_finish_requested ─▶ loop breaks
              ─▶ worker.stop()  (stop flag + join)
              ─▶ selection_session.close()      ← the UI is gone from here on
              ─▶ stitcher.finish()      ─▶ StitchedFrame
              ─▶ image_from_stitched_frame      (main thread: the tiled store is !Send)
-             ─▶ encode thread: image::write_png ─┐ run in parallel, then join
+             ─▶ encode thread: image::write_png_owned ─┐ run in parallel, then join
              ─▶ clipboard::serve_path_detached  ─┘
-             ─▶ "saved"
+             ─▶ return the chosen CaptureAction
 ```
 
 **The foreground ends at `close()`.** Everything after it — the conversion,
@@ -514,11 +663,13 @@ is `dyn TileCompressor`, deliberately single-threaded. Rows the canvas never
 captured stay RGB-zero and **alpha 0**, so ragged corners are see-through in
 the PNG rather than black.
 
-`write_png` converts to RGBA (`Xrgb8888` → alpha 255, `Argb8888` passthrough),
-because PNG has no XRGB.
+The capture worker's channel, the sample cache and preview scratch buffer are
+released before the final canvas is expanded. The tile store is dropped after
+conversion. `write_png_owned` compacts padded rows and swaps red and blue in
+place (`Xrgb8888` → alpha 255, `Argb8888` keeps alpha).
 
-`serve_path_detached` spawns `screenshot --clipboard-provider` as a **third
-process**. It is armed while the encode may still be running: the provider
+`serve_path_detached` spawns `screenshot --clipboard-provider` as a separate
+process. It is armed while the encode may still be running: the provider
 only advertises the *path* and reads the file at paste time, so it does not
 need the PNG to exist yet (a paste inside the ~tens-of-ms encode window fails
 rather than pasting a partial image). Wayland requires the data source to stay
@@ -533,21 +684,30 @@ a leak.
 Normal mode never enters sections 5–7. After the selection ends:
 
 ```
-session.frozen_captures_for_output()    ← materialise the chosen pixels
+session.take_frozen_captures(&viewport) ← transfer selected outputs only
 session.close()                         ← the frozen overlay disappears HERE
 encode thread: capture_size + capture_regions
-             + composite_captured_region + image::write_png ─┐ in parallel,
-clipboard::serve_path_detached                              ┘ then join, "saved"
+             + composite_owned_region + image::write_png_owned ─┐ in parallel,
+clipboard::serve_path_detached                              ┘ then join, return CaptureAction
 ```
 
 The foreground ends at `close()` — the same rule as long mode: compositing,
 encoding and the clipboard arm are background work, and the user's screen is
 live again while they run.
 
-The captures come from `session.frozen_captures_for_output()`, which materialises
-the stored without-cursor frame plus the `cursor_delta` patch when the user asked
-for the cursor. That keeps **one source of truth** for what was on screen: the
-pixels written are the pixels the overlay displayed, including the `H` decision.
+`take_frozen_captures` applies the cursor choice to the selected buffers and
+releases unselected ones. A whole-screen capture reuses the original pixel
+allocation. A crop or a multi-output selection creates a composite and drops
+its sources before encoding.
+
+### Result for scripts
+
+`C` changes the selection. `E` and `P` confirm it with an edit or pin request.
+The session retains the chosen `CaptureAction` until `app` reads it before
+closing the UI. Every successful path returns the action to `app::run`, which
+calls `cli::write_capture_result` once: `saved`, `e` or `p`, one ASCII space,
+the path's original bytes and a newline. The caller owns any follow-up command.
+Cancellation or a failed PNG/clipboard operation returns before this write.
 
 ---
 

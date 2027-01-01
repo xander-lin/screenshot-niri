@@ -1,11 +1,20 @@
+use std::collections::HashSet;
 use std::error::Error;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::cli::{Command, Mode};
+use crate::cli::{Args, Command, Mode};
+use crate::config::Config;
+use crate::niri_appearance::NiriAppearance;
 use crate::stitch::{ImageRgbView, PushResult, RawStitcher};
 use crate::wayland::screencopy::CaptureOutputRegion;
-use crate::wayland::selection::LongDirection;
+use crate::wayland::selection::{CaptureAction, LongDirection, SelectionOutcome, SelectionSession, WindowOutcome};
+
+mod preview;
+#[doc(hidden)]
+pub use preview::BenchmarkPreview;
+
+type CaptureResult = Result<CaptureAction, Box<dyn Error>>;
 
 const LONG_UI_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Frame-rate cap while the stitcher is refusing content. Every refused frame
@@ -21,40 +30,59 @@ fn long_frame_interval(max_frame_rate: u32) -> Duration {
 }
 
 pub fn run() -> Result<(), Box<dyn Error>> {
-    let config = crate::config::Config::load();
     match Command::parse()? {
         Command::Screenshot(args) if args.help => {
             print!("{}", crate::cli::HELP);
             Ok(())
         }
-        Command::Screenshot(args) if args.mode == Mode::Long => run_long(args, config),
-        Command::Screenshot(args) => run_normal(args, config),
+        Command::Screenshot(args) => {
+            let config = Config::load();
+            let action = crate::stitch::with_thread_limit(config.max_threads, || match args.mode {
+                Mode::Normal => run_normal(&args, &config),
+                Mode::Long => run_long(&args, &config),
+                Mode::Window => run_window(&args, &config),
+            })?;
+            // Scripts may open the file as soon as they read this result. Every
+            // capture path has completed both the PNG and the clipboard by now.
+            crate::cli::write_capture_result(std::io::stdout().lock(), action, &args.output_path)?;
+            Ok(())
+        }
         Command::ClipboardProvider(args) => crate::clipboard::serve_path(&args.path, args.mode),
     }
 }
 
-fn run_normal(args: crate::cli::Args, config: crate::config::Config) -> Result<(), Box<dyn Error>> {
-    // Both captures are still needed — the user can press `H` before confirming
-    // — but only one of them is now stored whole: the session keeps the
-    // without-cursor capture and reduces the other to the pixels they differ by
-    // (the cursor overlay; measured 0.07–0.13% of a 1920x1080 output).
-    let frozen_outputs = crate::wayland::screencopy::capture_outputs_with_cursor()?;
-    let frozen_outputs_without_cursor = crate::wayland::screencopy::capture_outputs_without_cursor()?;
-    let mut session = crate::wayland::selection::SelectionSession::with_frozen_pair(
-        &frozen_outputs,
-        &frozen_outputs_without_cursor,
-        config.border_width,
-    )?;
-    // The session has its own copies (one frame plus a cursor patch, and the
-    // overlay buffers it sized from them), so these two full-frame sets are dead
-    // weight while the user drags — 33 MB at 1920x1080. Dropping them here also
-    // makes the `H` choice below read from the session instead of from a
-    // second source of truth that could disagree with what was displayed.
-    drop(frozen_outputs);
-    drop(frozen_outputs_without_cursor);
-    match session.run_selection()? {
-        crate::wayland::selection::SelectionOutcome::Selected(viewport) => {
-            let captures = session.frozen_captures_for_output();
+fn run_normal(args: &Args, config: &Config) -> CaptureResult {
+    let mut session = freeze_for_selection(config)?;
+    let outcome = loop {
+        let outcome = session.run_selection()?;
+        let SelectionOutcome::WindowModeRequested = outcome else {
+            break outcome;
+        };
+        let mut niri = match crate::niri::NiriIpc::connect() {
+            Ok(niri) => niri,
+            Err(err) => {
+                eprintln!("screenshot: {err}");
+                session.clear_window_request();
+                continue;
+            }
+        };
+        let (outcome, appearance) = pick_windows(args, config, &mut session, &mut niri)?;
+        match outcome {
+            WindowOutcome::ReturnToNormal => {
+                session.close_window_picker()?;
+                // The desktop may have changed while browsing workspaces.
+                session = freeze_for_selection(config)?;
+            }
+            WindowOutcome::Cancelled => break SelectionOutcome::Cancelled,
+            WindowOutcome::Selected(ids) => {
+                return save_windows(args, session, niri, ids, appearance.as_ref());
+            }
+        }
+    };
+    match outcome {
+        SelectionOutcome::Selected(viewport) => {
+            let action = session.capture_action();
+            let captures = session.take_frozen_captures(&viewport);
             // The foreground ends at the release: close the overlays before
             // any save work, so the frozen screen disappears now and the
             // compositing, PNG encode and clipboard handshake all run as
@@ -64,14 +92,14 @@ fn run_normal(args: crate::cli::Args, config: crate::config::Config) -> Result<(
             let encode = std::thread::spawn(move || -> Result<(), String> {
                 let (width, height) =
                     viewport.capture_size(&captures).map_err(|e| e.to_string())?;
-                let frame = crate::image::composite_captured_region(
+                let frame = crate::image::composite_owned_region(
                     &viewport.capture_regions(&captures),
                     width,
                     height,
-                    &captures,
+                    captures,
                 )
                 .map_err(|e| e.to_string())?;
-                crate::image::write_png(&output_path, &frame).map_err(|e| e.to_string())
+                crate::image::write_png_owned(&output_path, frame).map_err(|e| e.to_string())
             });
             // Armed while the encode thread runs: the provider only
             // advertises the path and reads the file at paste time, so it
@@ -84,28 +112,140 @@ fn run_normal(args: crate::cli::Args, config: crate::config::Config) -> Result<(
                 .map_err(|_| "png encode thread panicked".to_string())
                 .and_then(|result| result)?;
             clipboard?;
-            println!("saved {}", args.output_path.display());
-            Ok(())
+            Ok(action)
         }
-        crate::wayland::selection::SelectionOutcome::LongModeRequested(viewport) => {
+        SelectionOutcome::LongModeRequested(viewport) => {
             run_long_capture(args, viewport, session, config)
         }
-        crate::wayland::selection::SelectionOutcome::Cancelled => {
+        SelectionOutcome::Cancelled => {
+            session.close()?;
+            Err("selection cancelled".into())
+        }
+        SelectionOutcome::WindowModeRequested => unreachable!("handled during selection"),
+    }
+}
+
+fn freeze_for_selection(config: &Config) -> Result<SelectionSession, Box<dyn Error>> {
+    // H must reproduce the alternate frame even if the desktop changed
+    // between captures. The session normally keeps only a small cursor patch.
+    let frozen_outputs = crate::wayland::screencopy::capture_outputs_with_cursor()?;
+    let frozen_outputs_without_cursor = crate::wayland::screencopy::capture_outputs_without_cursor()?;
+    SelectionSession::with_owned_frozen_pair(
+        frozen_outputs,
+        frozen_outputs_without_cursor,
+        config,
+    )
+}
+
+fn run_window(args: &Args, config: &Config) -> CaptureResult {
+    let mut niri = crate::niri::NiriIpc::connect()?;
+    let mut session = SelectionSession::new_window(config)?;
+    let (outcome, appearance) = pick_windows(args, config, &mut session, &mut niri)?;
+    match outcome {
+        WindowOutcome::Selected(ids) => save_windows(args, session, niri, ids, appearance.as_ref()),
+        WindowOutcome::ReturnToNormal => {
+            session.close_window_picker()?;
+            run_normal(args, config)
+        }
+        WindowOutcome::Cancelled => {
             session.close()?;
             Err("selection cancelled".into())
         }
     }
 }
 
-fn run_long(args: crate::cli::Args, config: crate::config::Config) -> Result<(), Box<dyn Error>> {
-    let mut selection_session = crate::wayland::selection::SelectionSession::new_long(config.border_width)?;
+fn pick_windows(
+    args: &Args,
+    config: &Config,
+    session: &mut SelectionSession,
+    niri: &mut crate::niri::NiriIpc,
+) -> Result<(WindowOutcome, Option<NiriAppearance>), Box<dyn Error>> {
+    let mut events = niri.watch_layout()?;
+    let mut appearance = niri.picker_appearance(config.niri_config_path(args.niri_config.as_deref()));
+    let mut motion = crate::niri::PickerMotion::default();
+    let mut last_refresh: Option<Instant> = None;
+    let outcome = session.run_window_picker(|navigation| {
+        if let Some(direction) = navigation {
+            niri.navigate(direction)?;
+        }
+        // Output geometry has no IPC event. A move can also settle without
+        // another event once niri has reported the destination.
+        let now = Instant::now();
+        if events.changed(&mut appearance)?
+            || navigation.is_some()
+            || motion.refresh_due(now)
+            || last_refresh.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
+        {
+            last_refresh = Some(now);
+            return Ok(Some(niri.picker_layout(&mut motion, appearance.current.as_ref(), now)?));
+        }
+        Ok(None)
+    })?;
+    Ok((outcome, appearance.current))
+}
+
+fn save_windows(
+    args: &Args,
+    session: SelectionSession,
+    mut niri: crate::niri::NiriIpc,
+    mut ids: HashSet<u64>,
+    appearance: Option<&NiriAppearance>,
+) -> CaptureResult {
+    let action = session.capture_action();
+    let layout = niri.layout()?;
+    session.close()?;
+    if ids.is_empty() {
+        // While dragging, the workspace reports a temporary replacement as
+        // active. Never turn an implicit capture into a shot of that window.
+        if layout.has_interactive_move() {
+            return Err("cannot identify the active window during a niri window move".into());
+        }
+        let id = layout.active_window().ok_or("no active niri window on the current workspace")?;
+        ids.insert(id);
+    }
+    let plan = layout.collage(&ids);
+    let planned = plan.ids();
+    validate_window_plan(&ids, &planned)?;
+    let corners = appearance
+        .map(|config| layout.capture_corners(&ids, config))
+        .unwrap_or_default();
+    // The Wayland toplevel identifiers in niri are the decimal IPC window
+    // IDs. Direct capture avoids temporary PNGs and intermediate clipboard
+    // selections, including when the caller requested just a file URI.
+    #[cfg(not(feature = "window-ipc-capture"))]
+    let mut images = crate::wayland::window_capture::capture_windows(&planned)?;
+    #[cfg(feature = "window-ipc-capture")]
+    let mut images = niri.capture_windows(&planned)?;
+    for (id, (geometry, radii)) in corners {
+        let image = images.get_mut(&id).ok_or("missing window screenshot")?;
+        crate::image::clip_window_corners(image, geometry, radii)?;
+    }
+    let frame = crate::image::compose_windows(&plan, images)?;
+    crate::image::write_png_owned(&args.output_path, frame)?;
+    crate::clipboard::serve_path_detached(&args.output_path, args.clipboard_mode)?;
+    Ok(action)
+}
+
+/// Reject a partial collage before asking the compositor for any pixels.
+fn validate_window_plan(selected: &HashSet<u64>, planned: &[u64]) -> Result<(), String> {
+    let planned: HashSet<_> = planned.iter().copied().collect();
+    let mut missing: Vec<_> = selected.difference(&planned).copied().collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    missing.sort_unstable();
+    Err(format!("selected niri windows closed or have no current placement: {missing:?}"))
+}
+
+fn run_long(args: &Args, config: &Config) -> CaptureResult {
+    let mut selection_session = SelectionSession::new_long_with_config(config)?;
     let viewport = match selection_session.run_selection()? {
-        crate::wayland::selection::SelectionOutcome::Selected(viewport) => viewport,
-        crate::wayland::selection::SelectionOutcome::LongModeRequested(viewport) => viewport,
-        crate::wayland::selection::SelectionOutcome::Cancelled => {
+        SelectionOutcome::Selected(viewport) | SelectionOutcome::LongModeRequested(viewport) => viewport,
+        SelectionOutcome::Cancelled => {
             selection_session.close()?;
             return Err("selection cancelled".into());
         }
+        SelectionOutcome::WindowModeRequested => unreachable!("window mode is disabled in long capture"),
     };
     run_long_capture(args, viewport, selection_session, config)
 }
@@ -124,10 +264,18 @@ enum CaptureMessage {
 /// stale region while the overlay already shows a different box (the root
 /// cause of spurious white borders in stitched long captures).
 enum PrepareAck {
-    Capture(CaptureOutputRegion),
+    Capture { region: CaptureOutputRegion, wait_for_damage: bool },
     /// Skip this frame: an edit drag is reshaping the box, or the clean
     /// overlay could not be committed (all buffers busy).
     Skip,
+}
+
+impl PrepareAck {
+    fn for_region(region: CaptureOutputRegion, previous: Option<CaptureOutputRegion>) -> Self {
+        // A static desktop might produce no more damage. Only wait once a
+        // valid frame for this exact viewport has reached the UI.
+        Self::Capture { region, wait_for_damage: previous == Some(region) }
+    }
 }
 
 struct LongCaptureWorker {
@@ -196,12 +344,12 @@ impl LongCaptureWorker {
                 // capture-clean overlay and hands back the region derived
                 // from that same rectangle. Skipping means the geometry was
                 // in flux (edit drag) or the clean render failed; retry.
-                let region = 'ack: loop {
+                let (region, wait_for_damage) = 'ack: loop {
                     if thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
                         return;
                     }
                     match ack_rx.recv_timeout(Duration::from_millis(10)) {
-                        Ok(PrepareAck::Capture(region)) => break 'ack region,
+                        Ok(PrepareAck::Capture { region, wait_for_damage }) => break 'ack (region, wait_for_damage),
                         Ok(PrepareAck::Skip) => {
                             crate::trace_log!("worker: prepare skipped, retrying");
                             std::thread::sleep(Duration::from_millis(8));
@@ -211,7 +359,7 @@ impl LongCaptureWorker {
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     }
                 };
-                match session.capture_region_frame_without_cursor(region, true, &thread_stop) {
+                match session.capture_region_frame_without_cursor(region, wait_for_damage, &thread_stop) {
                     Ok(Some(image)) => {
                         crate::trace_log!("worker: frame captured index={} {}x{}", index, image.width, image.height);
                         if sender.send(CaptureMessage::Frame { image, region }).is_err() {
@@ -267,11 +415,11 @@ impl Drop for LongCaptureWorker {
 }
 
 fn run_long_capture(
-    args: crate::cli::Args,
+    args: &Args,
     viewport: crate::geometry::SelectedViewport,
     mut selection_session: crate::wayland::selection::SelectionSession,
-    config: crate::config::Config,
-) -> Result<(), Box<dyn Error>> {
+    config: &Config,
+) -> CaptureResult {
     // L-promoted selections may span outputs even though the interactive
     // long path already clamps: fall back to the largest single-output piece.
     let mut viewport = viewport;
@@ -293,7 +441,7 @@ fn run_long_capture(
     let mut cancelled = false;
     let mut capture_finished = false;
     let mut capture_error = None;
-    let mut prev_raw: Option<(CaptureOutputRegion, crate::image::Image)> = None;
+    let mut raw_dedup = RawFrameDedup::default();
     // Allocation for the next preview image. The overlay window is the same
     // size on almost every frame, so this makes the 8.3 MB (1080p) preview
     // buffer a one-time cost instead of a per-frame allocation.
@@ -327,7 +475,7 @@ fn run_long_capture(
                     selection_session.complete_capture();
                 }
                 let _ = match decision {
-                    Some(region) => ack.send(PrepareAck::Capture(region)),
+                    Some(region) => ack.send(PrepareAck::for_region(region, raw_dedup.region)),
                     None => ack.send(PrepareAck::Skip),
                 };
             }
@@ -336,11 +484,10 @@ fn run_long_capture(
                     crate::trace_log!("ui: frame rejected by complete_capture (sticky invalid)");
                     continue;
                 }
-                if should_skip_duplicate_frame(prev_raw.as_ref().map(|(r, i)| (*r, i)), region, &image) {
+                if raw_dedup.should_skip(region, &image) {
                     crate::trace_log!("ui: frame skipped as duplicate");
                     continue;
                 }
-                prev_raw = Some((region, image));
                 let direction: Option<LongDirection> = match selection_session.long_direction() {
                     Some(crate::wayland::selection::SearchDirection::Down) => Some(LongDirection::Down),
                     Some(crate::wayland::selection::SearchDirection::Up) => Some(LongDirection::Up),
@@ -348,22 +495,21 @@ fn run_long_capture(
                     Some(crate::wayland::selection::SearchDirection::Right) => Some(LongDirection::Right),
                     Some(crate::wayland::selection::SearchDirection::Vertical) | None => None,
                 };
-                let current_frame = match prev_raw.as_ref() {
-                    Some((_, image)) => image,
-                    None => continue,
-                };
                 // One view, borrowed twice: `ImageRgbView` is `{ &Image, crop }`,
                 // so the compose and analysis halves of the push read the same
                 // pixels without a copy. Validating the image once is enough.
-                let view = match ImageRgbView::new(current_frame) {
+                let view = match ImageRgbView::new(&image) {
                     Ok(view) => view,
                     Err(_) => continue,
                 };
                 // `ImageRgbView` is `Copy` and holds no pixels of its own, so this is two
                 // views over one validated image, not a second copy.
                 let (compose, analysis) = (view, view);
-                let offset = crate::geometry::frame_screen_offset(region, current_frame);
-                let outcome = match stitcher.push_frame_with_offset(&compose, &analysis, direction, offset) {
+                let offset = crate::geometry::frame_screen_offset(region, &image);
+                let (capture_width, capture_height) = (image.width, image.height);
+                let outcome = stitcher.push_frame_with_offset(&compose, &analysis, direction, offset);
+                drop(image);
+                let outcome = match outcome {
                     Ok(o) => {
                         crate::trace_log!("ui: pushed frame offset=({},{}) outcome={:?}", offset.x, offset.y, o);
                         o
@@ -422,37 +568,10 @@ fn run_long_capture(
                             .find(|info| info.global_name == region.output_name)
                             .map(|info| info.logical)
                             .unwrap_or(preview_viewport);
-                        let window = preview_window(
-                            s,
-                            s.current_origin_x,
-                            s.current_origin_y,
-                            current_frame.width,
-                            current_frame.height,
-                            preview_viewport,
-                            output,
-                        );
-                        let recycled = std::mem::take(&mut preview_buffer);
-                        if let Ok(rendered) = crate::stitch::image_from_stitched_window_reusing(
-                            s,
-                            window,
-                            recycled,
+                        if let Ok(snapshot) = preview::snapshot(
+                            s, capture_width, capture_height, preview_viewport, output,
+                            std::mem::take(&mut preview_buffer),
                         ) {
-                            let (capture_width, capture_height) = (
-                                current_frame.width,
-                                current_frame.height,
-                            );
-                            let snapshot = crate::wayland::selection::LongPreviewSnapshot {
-                                image: rendered.image,
-                                // Exact, from the conversion: the overlay uses
-                                // it to memcpy the preview instead of testing
-                                // every pixel's alpha.
-                                opaque: rendered.opaque,
-                                current_origin_x: s.current_origin_x - window.x,
-                                current_origin_y: s.current_origin_y - window.y,
-                                viewport_rect: preview_viewport,
-                                capture_width: capture_width.max(1),
-                                capture_height: capture_height.max(1),
-                            };
                             // Recycle the displaced preview's allocation. Without
                             // this hand-off the buffer taken above is consumed
                             // by the snapshot and freed here, so every frame
@@ -523,7 +642,13 @@ fn run_long_capture(
         }
     }
     worker.stop();
+    let action = selection_session.capture_action();
     selection_session.close()?;
+    // The receiver may still own a queued frame. Release it and both scratch
+    // buffers before materializing the full-size output canvas.
+    drop(worker);
+    drop(raw_dedup);
+    drop(preview_buffer);
 
     if cancelled {
         return Err("long capture cancelled".into());
@@ -538,9 +663,10 @@ fn run_long_capture(
     // encode itself runs on the background thread with the clipboard armed
     // in parallel: the same exit shape as normal mode.
     let final_image = crate::stitch::image_from_stitched_frame(&stitched)?;
+    drop(stitched);
     let output_path = args.output_path.clone();
     let encode = std::thread::spawn(move || -> Result<(), String> {
-        crate::image::write_png(&output_path, &final_image).map_err(|e| e.to_string())
+        crate::image::write_png_owned(&output_path, final_image).map_err(|e| e.to_string())
     });
     let clipboard = crate::clipboard::serve_path_detached(&args.output_path, args.clipboard_mode);
     encode
@@ -548,8 +674,7 @@ fn run_long_capture(
         .map_err(|_| "png encode thread panicked".to_string())
         .and_then(|result| result)?;
     clipboard?;
-    println!("saved {}", args.output_path.display());
-    Ok(())
+    Ok(action)
 }
 
 /// The canvas region the overlay can display, as a [`CanvasWindow`].
@@ -613,8 +738,99 @@ fn preview_reach(
     )
 }
 
-/// Fast raw-frame similarity check. Samples every 8th pixel, 4px per row.
-/// Returns true if the frames are so similar they can be treated as duplicate.
+const RAW_DEDUP_STEP: usize = 8;
+
+/// The last frame that passed the raw dedup gate, whether or not it stitched.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct RawFrameDedup {
+    region: Option<CaptureOutputRegion>,
+    layout: (u32, u32, u32), // Width, height, stride.
+    samples: Vec<[u8; 3]>,
+}
+
+impl RawFrameDedup {
+    pub fn should_skip(&mut self, region: CaptureOutputRegion, image: &crate::image::Image) -> bool {
+        let layout = (image.width, image.height, image.stride);
+        let columns = (image.width as usize).div_ceil(RAW_DEDUP_STEP);
+        let rows = raw_frame_sample_rows(image);
+        // A geometry change may produce nearly identical pixels with brand-new
+        // strips. Always send that frame to the stitcher.
+        if self.region == Some(region)
+            && self.layout == layout
+            && !self.samples.is_empty()
+            && rows
+                .clone()
+                .is_some_and(|rows| self.matches(rows, columns))
+        {
+            return true;
+        }
+
+        self.region = Some(region);
+        self.layout = layout;
+        self.samples.clear();
+        if let Some(rows) = rows {
+            let Some(sample_count) = columns.checked_mul(rows.len()) else {
+                return false;
+            };
+            self.samples.reserve(sample_count);
+            for row in rows {
+                self.samples.extend(raw_frame_row_samples(row));
+            }
+        }
+        false
+    }
+
+    fn matches<'a>(&self, rows: impl Iterator<Item = &'a [u8]>, columns: usize) -> bool {
+        let sample_count = self.samples.len() as f64;
+        let mut total_diff = 0u64;
+        for (row, previous_row) in rows.zip(self.samples.chunks_exact(columns)) {
+            for ([b, g, r], &[old_b, old_g, old_r]) in raw_frame_row_samples(row).zip(previous_row) {
+                total_diff += u64::from(b.abs_diff(old_b))
+                    + u64::from(g.abs_diff(old_g))
+                    + u64::from(r.abs_diff(old_r));
+            }
+            // Same strict mean channel difference as before. Use the final
+            // sample count: the sum can only increase on subsequent rows.
+            if (total_diff as f64 / sample_count / 3.0) >= 0.5 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn raw_frame_sample_rows(
+    image: &crate::image::Image,
+) -> Option<impl ExactSizeIterator<Item = &[u8]> + Clone> {
+    let (width, height, stride) = (
+        image.width as usize,
+        image.height as usize,
+        image.stride as usize,
+    );
+    let required = stride.checked_mul(height)?;
+    // Keep the original offsets even for a short stride when all sampled
+    // colour bytes exist. The last sample needs only three bytes, not alpha.
+    let last_y = (height.checked_sub(1)? / RAW_DEDUP_STEP) * RAW_DEDUP_STEP;
+    let last_x = (width.checked_sub(1)? / RAW_DEDUP_STEP).checked_mul(RAW_DEDUP_STEP * 4)?;
+    let row_bytes = last_x.checked_add(3)?;
+    let last_sample_end = last_y.checked_mul(stride)?.checked_add(row_bytes)?;
+    if image.data.len() < required.max(last_sample_end) {
+        return None;
+    }
+    Some((0..height).step_by(RAW_DEDUP_STEP).map(move |y| {
+        let start = y * stride;
+        &image.data[start..start + row_bytes]
+    }))
+}
+
+fn raw_frame_row_samples(row: &[u8]) -> impl Iterator<Item = [u8; 3]> + '_ {
+    row.chunks(RAW_DEDUP_STEP * 4)
+        .map(|pixel| *pixel.first_chunk::<3>().unwrap())
+}
+
+/// Original full-frame comparison, kept as a test oracle for the sampled cache.
+#[cfg(test)]
 fn raw_frame_nearly_identical(a: &crate::image::Image, b: &crate::image::Image) -> bool {
     if a.width != b.width || a.height != b.height || a.stride != b.stride {
         return false;
@@ -644,22 +860,6 @@ fn raw_frame_nearly_identical(a: &crate::image::Image, b: &crate::image::Image) 
     (total_diff as f64 / samples as f64 / 3.0) < 0.5
 }
 
-/// Near-duplicate frames are skipped only while the capture region is
-/// unchanged: an edit-mode resize produces frames that are mostly identical
-/// yet carry brand-new strips that must reach the stitcher.
-fn should_skip_duplicate_frame(
-    previous: Option<(CaptureOutputRegion, &crate::image::Image)>,
-    region: CaptureOutputRegion,
-    current: &crate::image::Image,
-) -> bool {
-    match previous {
-        Some((previous_region, previous)) => {
-            previous_region == region && raw_frame_nearly_identical(previous, current)
-        }
-        None => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,6 +883,28 @@ mod tests {
             format: Format::Xrgb8888,
             data: vec![value; (stride * height) as usize],
         }
+    }
+
+    #[test]
+    fn only_wait_for_damage_after_a_valid_frame_at_the_same_position() {
+        let region = region_at(7, 10, 120, 180);
+        for (previous, expected) in [
+            (None, false),
+            (Some(region), true),
+            (Some(region_at(8, 10, 120, 180)), false),
+            (Some(region_at(7, 10, 120, 200)), false),
+        ] {
+            let PrepareAck::Capture { wait_for_damage, .. } = PrepareAck::for_region(region, previous) else { panic!() };
+            assert_eq!(wait_for_damage, expected);
+        }
+    }
+
+    #[test]
+    fn window_capture_rejects_partial_layouts_before_requesting_any_png() {
+        let selected = HashSet::from([7, 11]);
+        assert!(validate_window_plan(&selected, &[11, 7]).is_ok());
+        assert!(validate_window_plan(&selected, &[11]).unwrap_err().contains("[7]"));
+        assert!(validate_window_plan(&selected, &[]).is_err());
     }
 
     #[test]
@@ -733,7 +955,7 @@ mod tests {
     #[test]
     fn effective_frame_rate_prefers_flag_over_config() {
         // `--fps` wins when given; otherwise the config file value applies.
-        let config = crate::config::Config { max_fps: 15, border_width: 3 };
+        let config = Config::parse("max_fps = 15");
         assert_eq!(Some(45).unwrap_or(config.max_fps), 45);
         assert_eq!(None.unwrap_or(config.max_fps), 15);
     }
@@ -860,39 +1082,157 @@ mod tests {
 
     #[test]
     fn identical_frames_with_same_region_are_skipped() {
-        let previous = solid(8, 8, 100);
-        assert!(should_skip_duplicate_frame(
-            Some((region_at(10, 10, 8, 8), &previous)),
-            region_at(10, 10, 8, 8),
-            &solid(8, 8, 100),
-        ));
+        let mut dedup = RawFrameDedup::default();
+        let region = region_at(10, 10, 8, 8);
+        let frame = solid(8, 8, 100);
+        assert!(!dedup.should_skip(region, &frame));
+        assert!(dedup.should_skip(region, &frame));
     }
 
     #[test]
     fn identical_frames_with_changed_region_are_not_skipped() {
         // The static-footer workflow: after extending the selection box the
         // frame content is nearly identical, but the new strip must be kept.
-        let previous = solid(8, 8, 100);
-        assert!(!should_skip_duplicate_frame(
-            Some((region_at(10, 10, 8, 8), &previous)),
+        let mut dedup = RawFrameDedup::default();
+        let frame = solid(8, 8, 100);
+        for region in [
+            region_at(10, 10, 8, 8),
             region_at(10, 10, 8, 12),
-            &solid(8, 8, 100),
-        ));
-        assert!(!should_skip_duplicate_frame(
-            Some((region_at(10, 10, 8, 8), &previous)),
-            region_at(12, 10, 8, 8),
-            &solid(8, 8, 100),
-        ));
+            region_at(12, 10, 8, 12),
+        ] {
+            assert!(!dedup.should_skip(region, &frame));
+            assert_eq!(dedup.region, Some(region));
+            assert!(dedup.should_skip(region, &frame));
+        }
     }
 
     #[test]
-    fn differing_frames_and_first_frame_are_not_skipped() {
-        let previous = solid(8, 8, 100);
-        assert!(!should_skip_duplicate_frame(
-            Some((region_at(10, 10, 8, 8), &previous)),
-            region_at(10, 10, 8, 8),
-            &solid(8, 8, 220),
-        ));
-        assert!(!should_skip_duplicate_frame(None, region_at(10, 10, 8, 8), &solid(8, 8, 100)));
+    fn changed_frame_layout_is_not_skipped() {
+        let mut dedup = RawFrameDedup::default();
+        let region = region_at(10, 10, 8, 8);
+        let mut frame = solid(9, 8, 100);
+        let mut padded = solid(9, 8, 100);
+        padded.stride += 3;
+        padded.data.resize((padded.stride * padded.height) as usize, 100);
+        assert!(!dedup.should_skip(region, &solid(10, 8, 100)));
+        assert!(!dedup.should_skip(region, &frame));
+        assert!(!dedup.should_skip(region, &padded));
+        assert!(dedup.should_skip(region, &padded));
+        frame.height = 7;
+        assert!(!dedup.should_skip(region, &solid(9, 8, 100)));
+        assert!(!dedup.should_skip(region, &frame));
+    }
+
+    #[test]
+    fn sampled_dedup_matches_full_frame_comparison_at_the_threshold() {
+        let mut dedup = RawFrameDedup::default();
+        for width in [1u32, 7, 8, 9, 17, 31, 65, 257] {
+            for height in [1u32, 7, 8, 9, 17, 31, 65, 137] {
+                let region = region_at(10, 10, width as i32, height as i32);
+                for padding in [0, 1, 7, 32] {
+                    let mut previous = solid(width, height, 100);
+                    previous.stride += padding;
+                    previous
+                        .data
+                        .resize((previous.stride * height) as usize, 100);
+                    let channels = (width.div_ceil(8) * height.div_ceil(8) * 3) as usize;
+                    let cutoff = channels.div_ceil(2);
+                    for diff in [0, cutoff - 1, cutoff, cutoff + 1, channels * 19] {
+                        let mut current = previous.clone();
+                        // Only the sampled BGR bytes agree closely. The rest,
+                        // including alpha, padding and a trailing byte, must not matter.
+                        current.data.fill(220);
+                        current.data.push(220);
+                        let mut channel = 0;
+                        for y in (0..height as usize).step_by(8) {
+                            for x in (0..width as usize).step_by(8) {
+                                let offset = y * previous.stride as usize + x * 4;
+                                for byte in &mut current.data[offset..offset + 3] {
+                                    let change = (diff / channels
+                                        + usize::from(channel < diff % channels))
+                                        as u8;
+                                    *byte = if channel % 2 == 0 {
+                                        100 + change
+                                    } else {
+                                        100 - change
+                                    };
+                                    channel += 1;
+                                }
+                            }
+                        }
+                        let expected = raw_frame_nearly_identical(&previous, &current);
+                        assert_eq!(expected, diff * 2 < channels);
+                        dedup.should_skip(region, &previous);
+                        assert_eq!(
+                            dedup.should_skip(region, &current),
+                            expected,
+                            "{width}x{height}, padding {padding}, total difference {diff}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_truncated_and_short_stride_frames_keep_dedup_safe() {
+        let region = region_at(10, 10, 9, 9);
+        let mut dedup = RawFrameDedup::default();
+        let valid = solid(9, 9, 100);
+        let mut truncated = valid.clone();
+        truncated.data.pop(); // All samples exist, but the original size check fails.
+        for frame in [solid(0, 9, 100), solid(9, 0, 100), truncated] {
+            dedup.should_skip(region, &valid);
+            assert!(!dedup.should_skip(region, &frame));
+            assert_eq!(dedup.region, Some(region));
+            assert!(!raw_frame_nearly_identical(&frame, &frame));
+            assert!(!dedup.should_skip(region, &frame));
+            assert!(!dedup.should_skip(region, &valid));
+        }
+
+        let mut short_stride = valid;
+        short_stride.stride = 32;
+        short_stride.data.truncate(8 * 32 + 8 * 4 + 3);
+        // The last sample is readable (without its alpha byte), even across
+        // a row boundary. Preserve the old comparison for this layout too.
+        assert!(!dedup.should_skip(region, &short_stride));
+        assert!(raw_frame_nearly_identical(&short_stride, &short_stride));
+        assert!(dedup.should_skip(region, &short_stride));
+        short_stride.data.pop();
+        // The old comparison could index out of bounds here. An unreadable
+        // sample is not a match and cannot become a comparison reference.
+        assert!(!dedup.should_skip(region, &short_stride));
+        assert!(!dedup.should_skip(region, &short_stride));
+        short_stride.data.push(100);
+        assert!(!dedup.should_skip(region, &short_stride));
+        assert!(dedup.should_skip(region, &short_stride));
+    }
+
+    #[test]
+    fn skipped_frames_leave_the_reference_and_its_allocation_in_place() {
+        let region = region_at(10, 10, 17, 9);
+        let mut dedup = RawFrameDedup::default();
+        let a = solid(17, 9, 100);
+        let mut b = a.clone();
+        for pixel in b.data.chunks_exact_mut(4) {
+            pixel[0] += 1;
+        }
+        let mut c = b.clone();
+        for pixel in c.data.chunks_exact_mut(4) {
+            pixel[1] += 1;
+        }
+
+        assert!(!dedup.should_skip(region, &a));
+        let allocation = dedup.samples.as_ptr();
+        let mut previous = &a;
+        for (frame, skipped) in [(&b, true), (&b, true), (&c, false), (&b, true), (&a, false)] {
+            assert_eq!(raw_frame_nearly_identical(previous, frame), skipped);
+            assert_eq!(dedup.should_skip(region, frame), skipped);
+            assert_eq!(dedup.samples.as_ptr(), allocation);
+            if !skipped {
+                // This gate's reference advances even if stitching refuses the frame.
+                previous = frame;
+            }
+        }
     }
 }

@@ -1,15 +1,19 @@
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::wayland::selection::CaptureAction;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Normal,
     Long,
+    Window,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +34,7 @@ pub struct Args {
     pub mode: Mode,
     pub clipboard_mode: ClipboardMode,
     pub output_path: PathBuf,
+    pub niri_config: Option<PathBuf>,
     /// Explicit `--fps` override; `None` falls back to the config file's
     /// `max_fps` (and the hardcoded default when no config exists).
     pub max_frame_rate: Option<u32>,
@@ -44,7 +49,77 @@ pub struct ClipboardProviderArgs {
 /// Upper bound accepted for `--fps`.
 pub use crate::config::MAX_FRAME_RATE_LIMIT;
 
-pub const HELP: &str = "screenshot — Wayland screenshot tool: region, full-screen, and long/scroll capture\n\nUsage: screenshot [OPTIONS] [PATH]\n\nOptions:\n  -h, --help           Show this help text\n  -V, --version        Show version information\n      --long           Interactive long/scroll screenshot mode\n      --fps N          Long-capture frame-rate cap in fps (default: 30, range: 1-240;\n                      overrides the max_fps setting in ~/.config/screenshot/config)\n      --file [PATH]    Save to PATH, or to the Pictures/Screenshots directory when omitted\n  -o, --output PATH    Save to PATH instead of a temporary file\n      --name NAME      Output filename; adds .png when missing, timestamped when omitted\n      --url            Put a file URI on the clipboard instead of the image\n\nInteraction:\n  Drag                 Select a region; release saves and copies to the clipboard\n  1-9                  Capture a full screen; screens are numbered left to right\n  H                    Toggle the cursor in the output (cursor hidden by default)\n  L                    Switch the selected region to long/scroll capture\n  E                    Toggle selection-box editing; drag an edge to resize it.\n                        Editing blocks scroll; Enter or Space captures\n  Scroll               Scroll the content inside the region during long capture\n  Up / Down            Hint the vertical scroll direction for better stitching\n  Left / Right         Hint the horizontal scroll direction during long capture\n  Enter or Space       Finish long capture and stitch\n  Esc                  Cancel at any time\n\nWithout --file or --output, the PNG is written under $XDG_RUNTIME_DIR (or\n/tmp/screenshot-rust-<uid>) and the clipboard receives the image itself,\nor a file URI with --url.\n";
+pub const HELP: &str = "screenshot — Wayland screenshot tool: region, full-screen, and long/scroll capture
+
+Usage: screenshot [OPTIONS] [PATH]
+
+Options:
+  -h, --help           Show this help text
+  -V, --version        Show version information
+      --long           Interactive long/scroll screenshot mode
+      --window         Start with the live niri window picker (niri 26.12+)
+      --niri-config PATH  Use PATH for window appearance, overriding niri_config
+      --fps N          Long-capture frame-rate cap in fps (default: 30, range: 1-240;
+                       overrides the max_fps setting in the configuration file)
+      --file [PATH]    Save to PATH, or to the Pictures/Screenshots directory when omitted
+  -o, --output PATH    Save to PATH instead of a temporary file
+      --name NAME      Output filename; adds .png when missing, timestamped when omitted
+      --url            Put a file URI on the clipboard instead of the image
+
+Interaction (default shortcuts):
+  Drag                 Select a region; release saves and copies to the clipboard
+  1-9                  Capture a full screen; screens are numbered left to right
+  0                    Capture all screens immediately
+  S                    Open the numbered screen picker
+  Click screen numbers Toggle entire screens; Enter captures the selection
+  H                    Toggle the cursor in the output (cursor hidden by default)
+  W                    Toggle niri window mode; click window badges, then press Enter
+                       With no windows selected, confirmation captures the active window
+  Arrow keys           Browse columns and workspaces in window mode
+  L                    Switch the selected region to long/scroll capture
+  C                    Toggle selection-box adjustment; drag an edge to resize or
+                       drag inside to move. Adjustment blocks scroll; Enter or Space captures
+  E / P                Confirm with an edit or pin notification, respectively.
+                       Use while dragging a region, after adjusting it with C, with
+                       screens selected in S, in W window mode, or during long capture
+  Scroll               Scroll the content inside the region during long capture
+  Up / Down            Hint the vertical scroll direction for better stitching
+  Left / Right         Hint the horizontal scroll direction during long capture
+  Enter or Space       Finish long capture and stitch
+  R                    Toggle the stitched canvas view during long capture
+  Esc                  Cancel at any time
+
+Configuration: $XDG_CONFIG_HOME/screenshot/config (default: ~/.config/screenshot/config).
+  Use max_threads = 4 to cap threads per long-capture image-processing pass,
+  including the calling thread (range: 1-4; default: 4).
+  Use shortcut.ACTION = KEY to remap physical keys inside the app, e.g.
+  shortcut.window_mode = F2 or shortcut.pin = Q. See README for all actions.
+  Use niri_config = PATH for window appearance; relative paths here are relative
+  to this file. Relative --niri-config paths are relative to the working directory.
+
+Without --file or --output, the PNG is written under $XDG_RUNTIME_DIR (or
+/tmp/screenshot-rust-<uid>) and the clipboard receives the image itself,
+or a file URI with --url.
+
+On success, prints saved PATH, e PATH (edit), or p PATH (pin) to stdout, followed
+by a newline. PATH is everything after the first ASCII space up to the final
+newline, with the original path bytes preserved.
+";
+
+pub(crate) fn write_capture_result(
+    mut out: impl Write,
+    action: CaptureAction,
+    path: &Path,
+) -> io::Result<()> {
+    let prefix: &[u8] = match action {
+        CaptureAction::Save => b"saved ",
+        CaptureAction::Edit => b"e ",
+        CaptureAction::Pin => b"p ",
+    };
+    out.write_all(prefix)?;
+    out.write_all(path.as_os_str().as_bytes())?;
+    out.write_all(b"\n")
+}
 
 impl Command {
     pub fn parse() -> Result<Self, Box<dyn Error>> {
@@ -64,6 +139,8 @@ impl Args {
     fn parse_from(raw: Vec<OsString>) -> Result<Self, Box<dyn Error>> {
         let mut help = false;
         let mut long = false;
+        let mut window = false;
+        let mut niri_config = None;
         let mut max_frame_rate: Option<u32> = None;
         let mut clipboard_mode = ClipboardMode::ImagePng;
         let mut output_path = None;
@@ -82,6 +159,19 @@ impl Args {
                 std::process::exit(0);
             } else if arg == "--long" {
                 long = true;
+                index += 1;
+            } else if arg == "--window" {
+                window = true;
+                index += 1;
+            } else if arg == "--niri-config" {
+                let value = raw
+                    .get(index + 1)
+                    .filter(|value| !is_option(value))
+                    .ok_or("--niri-config requires a path")?;
+                niri_config = Some(parse_niri_config(value)?);
+                index += 2;
+            } else if let Some(value) = strip_os_prefix(arg, "--niri-config=") {
+                niri_config = Some(parse_niri_config(value)?);
                 index += 1;
             } else if arg == "--fps" {
                 index += 1;
@@ -138,6 +228,9 @@ impl Args {
         if output_path.is_some() && file_requested {
             return Err("--output and --file cannot be used together".into());
         }
+        if long && window {
+            return Err("--long and --window cannot be used together".into());
+        }
 
         let output_path = if let Some(path) = output_path {
             resolve_explicit_output_path(path, generated_name.as_deref())
@@ -149,12 +242,24 @@ impl Args {
 
         Ok(Self {
             help,
-            mode: if long { Mode::Long } else { Mode::Normal },
+            mode: match (long, window) {
+                (true, _) => Mode::Long,
+                (_, true) => Mode::Window,
+                _ => Mode::Normal,
+            },
             clipboard_mode,
             output_path,
+            niri_config,
             max_frame_rate,
         })
     }
+}
+
+fn parse_niri_config(value: &OsStr) -> Result<PathBuf, Box<dyn Error>> {
+    if value.is_empty() {
+        return Err("--niri-config requires a path".into());
+    }
+    Ok(PathBuf::from(value))
 }
 
 fn parse_frame_rate(value: &OsStr) -> Result<u32, Box<dyn Error>> {
@@ -318,6 +423,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn capture_result_uses_the_action_prefix() {
+        let path = Path::new("capture.png");
+        for (action, expected) in [
+            (CaptureAction::Save, "saved capture.png\n"),
+            (CaptureAction::Edit, "e capture.png\n"),
+            (CaptureAction::Pin, "p capture.png\n"),
+        ] {
+            let mut out = Vec::new();
+            write_capture_result(&mut out, action, path).unwrap();
+            assert_eq!(out, expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn capture_result_preserves_spaces_and_non_ascii_path_bytes() {
+        let mut out = Vec::new();
+        let path = Path::new(" 截图 1.png");
+        write_capture_result(&mut out, CaptureAction::Edit, path).unwrap();
+        assert_eq!(out, "e  截图 1.png\n".as_bytes());
+    }
+
+    #[test]
+    fn capture_result_preserves_non_utf8_path_bytes() {
+        let mut out = Vec::new();
+        let path = Path::new(OsStr::from_bytes(b"capture \xff.png"));
+        write_capture_result(&mut out, CaptureAction::Pin, path).unwrap();
+        assert_eq!(out, b"p capture \xff.png\n");
+    }
+
+    #[test]
+    fn capture_result_propagates_write_errors() {
+        for capacity in [0, b"saved ".len(), b"saved capture.png".len()] {
+            let mut out = vec![0; capacity];
+            let err = write_capture_result(
+                out.as_mut_slice(),
+                CaptureAction::Save,
+                Path::new("capture.png"),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        }
+    }
+
+    #[test]
     fn name_appends_png_and_rejects_slashes() {
         assert_eq!(parse_output_name(OsStr::new("capture")).unwrap(), "capture");
         assert_eq!(output_filename(Some("capture")), "capture.png");
@@ -341,6 +490,45 @@ mod tests {
     fn long_is_parsed_as_long_mode() {
         let args = Args::parse_from(vec![OsString::from("--long")]).unwrap();
         assert_eq!(args.mode, Mode::Long);
+    }
+
+    #[test]
+    fn niri_config_accepts_both_forms_for_window_mode() {
+        let parse = |raw: &[&str]| Args::parse_from(raw.iter().map(OsString::from).collect());
+        let args = parse(&["--window", "--niri-config", "relative/config.kdl"]).unwrap();
+        assert_eq!(args.mode, Mode::Window);
+        assert_eq!(args.niri_config.as_deref(), Some(Path::new("relative/config.kdl")));
+        // A normal start can still enter the window picker with W.
+        let args = parse(&["--niri-config=other config.kdl"]).unwrap();
+        assert_eq!(args.mode, Mode::Normal);
+        assert_eq!(args.niri_config.as_deref(), Some(Path::new("other config.kdl")));
+        for raw in [&["--niri-config"][..], &["--niri-config="], &["--niri-config", "--window"]] {
+            assert!(parse(raw).is_err());
+        }
+    }
+
+    #[test]
+    fn cli_niri_config_takes_precedence_in_both_window_entry_paths() {
+        use crate::config::Config;
+
+        let config = Config::parse("niri_config = /other/niri.kdl");
+        for mode in [&[][..], &["--window"][..]] {
+            let parse = |extra: &[&str]| {
+                Args::parse_from(mode.iter().chain(extra).copied().map(OsString::from).collect())
+                    .unwrap()
+            };
+            let args = parse(&["--niri-config=cli/niri.kdl"]);
+            assert_eq!(
+                config.niri_config_path(args.niri_config.as_deref()),
+                Some(Path::new("cli/niri.kdl")),
+            );
+            let args = parse(&[]);
+            assert_eq!(
+                config.niri_config_path(args.niri_config.as_deref()),
+                Some(Path::new("/other/niri.kdl")),
+            );
+            assert_eq!(Config::default().niri_config_path(args.niri_config.as_deref()), None);
+        }
     }
 
     #[test]

@@ -1,9 +1,13 @@
+use std::borrow::Cow;
 use std::error::Error;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::FileExt;
 
 use wayland_client::protocol::{
     wl_buffer::WlBuffer,
-    wl_output::WlOutput,
+    wl_output::{self, Transform, WlOutput},
     wl_registry::{self, WlRegistry},
     wl_shm::{Format, WlShm},
     wl_shm_pool::WlShmPool,
@@ -15,6 +19,9 @@ use wayland_protocols_wlr::screencopy::v1::client::{
 };
 
 use crate::image::Image;
+
+mod orientation;
+pub(crate) use orientation::swaps_axes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Region {
@@ -58,13 +65,23 @@ impl BufferSpec {
     fn matches(self, width: u32, height: u32, stride: u32, format: Format) -> bool {
         self.width == width && self.height == height && self.stride == stride && self.format == format
     }
+
+    fn into_image(self, data: Vec<u8>) -> Image {
+        Image {
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            format: self.format,
+            data,
+        }
+    }
 }
 
 struct ShmImage {
     spec: BufferSpec,
     size: usize,
-    data: *mut u8,
-    _fd: OwnedFd,
+    mapping: *mut u8,
+    file: File,
     pool: WlShmPool,
     buffer: WlBuffer,
 }
@@ -73,9 +90,9 @@ impl Drop for ShmImage {
     fn drop(&mut self) {
         self.buffer.destroy();
         self.pool.destroy();
-        if !self.data.is_null() && self.size != 0 {
+        if !self.mapping.is_null() && self.size != 0 {
             unsafe {
-                libc::munmap(self.data.cast(), self.size);
+                libc::munmap(self.mapping.cast(), self.size);
             }
         }
     }
@@ -84,6 +101,8 @@ impl Drop for ShmImage {
 struct State {
     requested_output_name: Option<u32>,
     output: Option<WlOutput>,
+    transform: Option<Transform>,
+    transform_error: Option<&'static str>,
     output_names: Vec<u32>,
     shm: Option<WlShm>,
     screencopy: Option<ZwlrScreencopyManagerV1>,
@@ -93,6 +112,7 @@ struct State {
     done: bool,
     failed: bool,
     image: Option<Image>,
+    map_shm: bool,
     wait_for_damage: bool,
 }
 
@@ -101,6 +121,8 @@ impl State {
         Self {
             requested_output_name,
             output: None,
+            transform: None,
+            transform_error: None,
             output_names: Vec::new(),
             shm: None,
             screencopy: None,
@@ -110,8 +132,34 @@ impl State {
             done: false,
             failed: false,
             image: None,
+            map_shm: false,
             wait_for_damage: false,
         }
+    }
+
+    fn update_transform(&mut self, name: u32, transform: WEnum<Transform>) {
+        if self.requested_output_name != Some(name) {
+            return;
+        }
+        // An existing canvas has one coordinate system. A 180° change can
+        // invalidate it without changing the buffer dimensions at all.
+        match transform {
+            WEnum::Value(value) if self.transform.is_none_or(|old| old == value) => {
+                self.transform = Some(value);
+            }
+            WEnum::Value(_) => self.transform_error = Some("output orientation changed during capture"),
+            WEnum::Unknown(_) => self.transform_error = Some("unknown wl_output transform"),
+        }
+        if self.transform_error.is_some() {
+            self.failed = true;
+        }
+    }
+
+    fn check_transform(&self) -> Result<Transform, &'static str> {
+        if let Some(err) = self.transform_error {
+            return Err(err);
+        }
+        self.transform.ok_or("missing wl_output geometry for capture")
     }
 }
 
@@ -171,9 +219,16 @@ fn capture_output(output_name: u32, overlay_cursor: bool) -> Result<Image, Box<d
         frame.destroy();
     }
     if state.failed {
-        return Err("screencopy failed".into());
+        return Err(state.transform_error.unwrap_or("screencopy failed").into());
     }
-    state.image.take().ok_or_else(|| "screencopy completed without image".into())
+    let shm_image = state.shm_image.as_ref().ok_or("screencopy completed without image")?;
+    Ok(read_shm_image(
+        &shm_image.file,
+        shm_image.spec,
+        shm_image.size,
+        state.check_transform()?,
+        state.y_inverted,
+    )?)
 }
 
 // ── Persistent capture session ─────────────────────────────────────────
@@ -190,6 +245,7 @@ impl CaptureSession {
         let mut event_queue = conn.new_event_queue::<State>();
         let qh = event_queue.handle();
         let mut state = State::new(Some(output_name));
+        state.map_shm = true;
 
         conn.display().get_registry(&qh, ());
         event_queue.roundtrip(&mut state)?;
@@ -205,14 +261,17 @@ impl CaptureSession {
         Ok(Self { conn, event_queue, state })
     }
 
-    /// Capture an output-local logical rectangle. Returned dimensions are
-    /// compositor-provided buffer pixels; `None` means the stop flag was set.
+    /// Capture an output-local logical rectangle. Return the actual captured
+    /// pixels in desktop orientation; `None` means the stop flag was set.
     pub fn capture_region_frame_without_cursor(
         &mut self,
         region: CaptureOutputRegion,
         wait_for_damage: bool,
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<Option<Image>, Box<dyn Error>> {
+        if let Some(err) = self.state.transform_error {
+            return Err(err.into());
+        }
         self.state.image = None;
         self.state.wait_for_damage = wait_for_damage;
         self.state.done = false;
@@ -277,7 +336,7 @@ impl CaptureSession {
             frame.destroy();
         }
         if self.state.failed {
-            return Err("screencopy region capture failed".into());
+            return Err(self.state.transform_error.unwrap_or("screencopy region capture failed").into());
         }
         self.state.image.take().map(Some).ok_or_else(|| "screencopy region completed without image".into())
     }
@@ -308,18 +367,13 @@ impl Dispatch<WlRegistry, ()> for State {
                 state.shm = Some(registry.bind::<WlShm, _, _>(name, version.min(1), qh, ()))
             }
             "wl_output" => {
-                let output = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, ());
                 state.output_names.push(name);
-                if state.requested_output_name == Some(name)
-                    || (state.requested_output_name.is_none() && state.output.is_none())
-                {
-                    state.output = Some(output);
+                if state.requested_output_name == Some(name) {
+                    state.output = Some(registry.bind::<WlOutput, _, _>(name, version.min(4), qh, name));
                 }
             }
-            "zwlr_screencopy_manager_v1" => {
-                if version >= 3 {
-                    state.screencopy = Some(registry.bind::<ZwlrScreencopyManagerV1, _, _>(name, 3, qh, ()));
-                }
+            "zwlr_screencopy_manager_v1" if version >= 3 => {
+                state.screencopy = Some(registry.bind::<ZwlrScreencopyManagerV1, _, _>(name, 3, qh, ()));
             }
             _ => {}
         }
@@ -364,7 +418,8 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
                     return;
                 }
                 state.shm_image = None;
-                match create_shm_image(shm, width, height, stride, format, qh) {
+                let spec = BufferSpec { width, height, stride, format };
+                match create_shm_image(shm, spec, state.map_shm, qh) {
                     Ok(image) => state.shm_image = Some(image),
                     Err(_) => {
                         state.failed = true;
@@ -385,10 +440,8 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
                 }
             }
             zwlr_screencopy_frame_v1::Event::Damage { .. } => {}
-            zwlr_screencopy_frame_v1::Event::Flags { flags } => {
-                if let WEnum::Value(flags) = flags {
-                    state.y_inverted = flags.contains(zwlr_screencopy_frame_v1::Flags::YInvert);
-                }
+            zwlr_screencopy_frame_v1::Event::Flags { flags: WEnum::Value(flags) } => {
+                state.y_inverted = flags.contains(zwlr_screencopy_frame_v1::Flags::YInvert);
             }
             zwlr_screencopy_frame_v1::Event::Ready { .. } => {
                 let Some(image) = state.shm_image.as_ref() else {
@@ -396,19 +449,20 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
                     state.done = true;
                     return;
                 };
-                let bytes = unsafe { std::slice::from_raw_parts(image.data, image.size) };
-                let spec = image.spec;
-                state.image = Some(Image {
-                    width: spec.width,
-                    height: spec.height,
-                    stride: spec.stride,
-                    format: spec.format,
-                    data: if state.y_inverted {
-                        flip_rows(bytes, spec.height, spec.stride)
-                    } else {
-                        bytes.to_vec()
-                    },
-                });
+                // Sessions copy from their reusable mapping. One-shot captures
+                // have no client mapping and read the fd after dispatch returns.
+                if !image.mapping.is_null() {
+                    let bytes = unsafe { std::slice::from_raw_parts(image.mapping, image.size) };
+                    match state.check_transform() {
+                        Ok(transform) => state.image = Some(orientation::normalize(
+                            image.spec, Cow::Borrowed(bytes), transform, state.y_inverted,
+                        )),
+                        Err(err) => {
+                            state.transform_error = Some(err);
+                            state.failed = true;
+                        }
+                    }
+                }
                 state.done = true;
             }
             zwlr_screencopy_frame_v1::Event::Failed => {
@@ -420,26 +474,19 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
     }
 }
 
-fn flip_rows(bytes: &[u8], height: u32, stride: u32) -> Vec<u8> {
-    let stride = stride as usize;
-    let height = height as usize;
-    let mut flipped = vec![0; bytes.len()];
-    for y in 0..height {
-        let src = (height - 1 - y) * stride;
-        let dst = y * stride;
-        flipped[dst..dst + stride].copy_from_slice(&bytes[src..src + stride]);
-    }
-    flipped
+fn read_shm_image(file: &File, spec: BufferSpec, size: usize, transform: Transform, y_inverted: bool) -> io::Result<Image> {
+    let mut data = vec![0; size];
+    file.read_exact_at(&mut data, 0)?;
+    Ok(orientation::normalize(spec, Cow::Owned(data), transform, y_inverted))
 }
 
 fn create_shm_image(
     shm: &WlShm,
-    width: u32,
-    height: u32,
-    stride: u32,
-    format: Format,
+    spec: BufferSpec,
+    map_shm: bool,
     qh: &QueueHandle<State>,
 ) -> Result<ShmImage, Box<dyn Error>> {
+    let BufferSpec { width, height, stride, format } = spec;
     if width == 0 || height == 0 || stride < width.saturating_mul(4) {
         return Err(format!("invalid screencopy buffer geometry {width}x{height} stride {stride}").into());
     }
@@ -449,28 +496,31 @@ fn create_shm_image(
     }
     let file = tempfile::tempfile()?;
     file.set_len(size as u64)?;
-    let fd = OwnedFd::from(file);
-    let data = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            size,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            fd.as_fd().as_raw_fd(),
-            0,
-        )
+    let mapping = if map_shm {
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if mapping == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error().into());
+        }
+        mapping.cast()
+    } else {
+        std::ptr::null_mut()
     };
-    if data == libc::MAP_FAILED {
-        return Err(std::io::Error::last_os_error().into());
-    }
     // `wl_shm.create_pool` takes an i32 byte count. Above 2 GiB (~537
     // megapixels) the cast would wrap to a negative length, so refuse
     // rather than hand the compositor a bogus size.
     let pool_size = i32::try_from(size).map_err(|_| "shm buffer exceeds 2 GiB")?;
-    let pool = shm.create_pool(fd.as_fd(), pool_size, qh, ());
+    let pool = shm.create_pool(file.as_fd(), pool_size, qh, ());
     let buffer = pool.create_buffer(0, width as i32, height as i32, stride as i32, format, qh, ());
-    let spec = BufferSpec { width, height, stride, format };
-    Ok(ShmImage { spec, size, data: data.cast(), _fd: fd, pool, buffer })
+    Ok(ShmImage { spec, size, mapping, file, pool, buffer })
 }
 
 impl Dispatch<WlShm, ()> for State {
@@ -481,7 +531,13 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for State {
     fn event(_: &mut Self, _: &ZwlrScreencopyManagerV1, _: <ZwlrScreencopyManagerV1 as wayland_client::Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
-delegate_noop!(State: ignore WlOutput);
+impl Dispatch<WlOutput, u32> for State {
+    fn event(state: &mut Self, _: &WlOutput, event: wl_output::Event, name: &u32, _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_output::Event::Geometry { transform, .. } = event {
+            state.update_transform(*name, transform);
+        }
+    }
+}
 delegate_noop!(State: ignore WlBuffer);
 delegate_noop!(State: ignore WlShmPool);
 
@@ -489,6 +545,22 @@ delegate_noop!(State: ignore WlShmPool);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn only_the_requested_output_can_change_capture_orientation() {
+        let mut state = State::new(Some(42));
+        state.update_transform(7, WEnum::Value(Transform::Normal));
+        assert!(state.check_transform().is_err());
+        state.update_transform(42, WEnum::Value(Transform::Flipped180));
+        state.update_transform(7, WEnum::Unknown(123));
+        state.update_transform(42, WEnum::Value(Transform::Flipped180));
+        assert_eq!(state.check_transform(), Ok(Transform::Flipped180));
+        assert!(!state.failed);
+        state.update_transform(42, WEnum::Value(Transform::Normal));
+        state.update_transform(42, WEnum::Value(Transform::Flipped180));
+        assert!(state.failed && state.check_transform().is_err());
+    }
 
     /// A capture session reuses its pool, buffer and mapping across frames.
     /// Reusing them for a different geometry would hand the compositor a
@@ -501,5 +573,45 @@ mod tests {
         assert!(!spec.matches(101, 50, 400, Format::Argb8888), "a wider region");
         assert!(!spec.matches(100, 51, 400, Format::Argb8888), "a taller region");
         assert!(!spec.matches(100, 50, 404, Format::Argb8888), "a different stride");
+    }
+
+    #[test]
+    fn one_shot_read_preserves_format_and_padded_rows() {
+        let rows = [
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            [9, 10, 11, 12, 13, 14, 15, 16],
+            [17, 18, 19, 20, 21, 22, 23, 24],
+        ];
+        let bytes = rows.as_flattened();
+        let mut file = tempfile::tempfile().unwrap();
+        // Leave the file cursor at EOF to check that the read starts at offset 0.
+        file.write_all(bytes).unwrap();
+
+        for format in [Format::Argb8888, Format::Xrgb8888] {
+            let spec = BufferSpec { width: 1, height: 3, stride: 8, format };
+            let normal = read_shm_image(&file, spec, bytes.len(), Transform::Normal, false).unwrap();
+            assert_eq!(
+                (normal.width, normal.height, normal.stride, normal.format),
+                (1, 3, 8, format)
+            );
+            assert_eq!(normal.data, bytes);
+
+            let inverted = read_shm_image(&file, spec, bytes.len(), Transform::Normal, true).unwrap();
+            assert_eq!(
+                (inverted.width, inverted.height, inverted.stride, inverted.format),
+                (1, 3, 8, format)
+            );
+            assert_eq!(inverted.data, [rows[2], rows[1], rows[0]].as_flattened());
+        }
+    }
+
+    #[test]
+    fn one_shot_read_rejects_a_short_buffer() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(7).unwrap();
+        let spec = BufferSpec { width: 1, height: 2, stride: 4, format: Format::Xrgb8888 };
+
+        let error = read_shm_image(&file, spec, 8, Transform::Normal, false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 }

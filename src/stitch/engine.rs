@@ -1059,31 +1059,38 @@ fn score_tops(
     let by_positions = tops.len() as u64 / EDGE_PARALLEL_MIN_POSITIONS_PER_THREAD;
     let by_work = work / EDGE_PARALLEL_MIN_WORK;
     let threads = cap_threads(by_positions.min(by_work));
-    if threads <= 1 || tops.len() < threads * EDGE_PARALLEL_MIN_POSITIONS_PER_THREAD as usize {
+    score_tops_with_threads(canvas, ladder, tops, min_overlap, threads)
+}
+
+fn score_tops_with_threads(
+    canvas: &EdgeCanvas,
+    ladder: &EdgeLadder,
+    tops: &[i32],
+    min_overlap: u32,
+    threads: usize,
+) -> Vec<Option<Score>> {
+    if threads <= 1 || tops.len() <= 1 {
         return tops
             .iter()
             .map(|&top| canvas.score(ladder, top, min_overlap))
             .collect();
     }
     let chunk = tops.len().div_ceil(threads);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = tops
-            .chunks(chunk)
-            .map(|chunk| {
-                scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|&top| canvas.score(ladder, top, min_overlap))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        let mut scores = Vec::with_capacity(tops.len());
-        for handle in handles {
-            scores.extend(handle.join().expect("scoring helper panicked"));
+    let mut scores = vec![None; tops.len()];
+    let (first_tops, rest_tops) = tops.split_at(chunk);
+    let (first_scores, rest_scores) = scores.split_at_mut(chunk);
+    let score_chunk = |tops: &[i32], scores: &mut [Option<Score>]| {
+        for (&top, score) in tops.iter().zip(scores) {
+            *score = canvas.score(ladder, top, min_overlap);
         }
-        scores
-    })
+    };
+    std::thread::scope(|scope| {
+        for (tops, scores) in rest_tops.chunks(chunk).zip(rest_scores.chunks_mut(chunk)) {
+            scope.spawn(move || score_chunk(tops, scores));
+        }
+        score_chunk(first_tops, first_scores);
+    });
+    scores
 }
 
 impl WindowedEdgeMatcher {
@@ -3279,6 +3286,33 @@ mod tests {
             let cached_again = cache.cost(&canvas, &ladder, top, 16);
             assert_eq!(direct.map(|s| s.cost), cached_first.map(|s| s.cost));
             assert_eq!(cached_first.map(|s| s.cost), cached_again.map(|s| s.cost));
+        }
+    }
+
+    #[test]
+    fn split_scoring_keeps_input_order_and_missing_scores() {
+        let frame = frame_from(0, 60);
+        let ladder = EdgeLadder::from_source(&frame, EdgeLadder::session_gain(&frame)).unwrap();
+        let mut canvas = EdgeCanvas::new(ladder.bins);
+        canvas.write(-50, &ladder);
+        canvas.write(40, &ladder);
+
+        // Two identical placements are split across chunks, along with scores
+        // with partial evidence, misses and an uneven final chunk.
+        let mut tops: Vec<_> = (-125..=125).rev().collect();
+        tops[10] = -50;
+        tops[170] = 40;
+        let serial = score_tops_with_threads(&canvas, &ladder, &tops, 16, 1);
+        assert!(serial[10].is_some());
+        assert_eq!(serial[10], serial[170]);
+        assert!(serial.contains(&None));
+        assert!(serial.iter().flatten().any(|score| score.cost > 0.0));
+        for threads in [2, 3, 4] {
+            assert_eq!(
+                score_tops_with_threads(&canvas, &ladder, &tops, 16, threads),
+                serial,
+                "{threads} threads"
+            );
         }
     }
 

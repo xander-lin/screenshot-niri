@@ -1,28 +1,28 @@
-//! Scoped parallelism for the two cache-local per-frame passes.
-//!
-//! Long capture is a burst of work on one core: at 4K a push and its preview
-//! cost ~13 ms inside a 33 ms frame budget. A single core held at its boost
-//! clock is what makes that burst expensive in package power on parts that must
-//! raise every core to serve one. Both passes here split the work into
-//! independent bands — rows of a frame, positions in a scoring window — so the
-//! helpers read their own slice of an input that is already in memory and write
-//! only their own output slice. There is no shared mutable state anywhere
-//! between them, which is what keeps the cache traffic to the read-only input
-//! and avoids the coherence cost that makes naive threading slower than the
-//! single-threaded loop.
-//!
-//! The thread budget is deliberately small: four helpers is enough to leave the
-//! boost range, and keeping the fan-out low keeps every helper on its own L1/L2
-//! working set instead of competing for one core's cache.
+//! One budget for conversion, matching, preview expansion and overlay drawing.
+//! These synchronous passes run in sequence. Each count includes the caller.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 
-/// Upper bound on helper threads for one per-frame pass.
-///
-/// More helpers would not shorten the memory-bound part (a 4K frame is 25 MB of
-/// RGB traffic) and would spread the shared last-level cache across more
-/// cores. Four is the smallest fan-out that removes the single-core burst.
-pub(super) const MAX_HELPER_THREADS: usize = 4;
+const MAX_THREADS: usize = 4;
+
+thread_local! {
+    static LIMIT: Cell<usize> = const { Cell::new(MAX_THREADS) };
+}
+
+/// Limit per-pass parallelism on the calling thread for a replay or test.
+/// Worker closures process independent slices and never schedule another pass.
+/// Nested limits can only reduce the budget. Restore it even on unwinding.
+pub fn with_thread_limit<T>(limit: usize, run: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LIMIT.set(self.0);
+        }
+    }
+    let _restore = Restore(LIMIT.replace(limit.clamp(1, LIMIT.get())));
+    run()
+}
 
 fn available_threads() -> usize {
     static AVAILABLE: OnceLock<usize> = OnceLock::new();
@@ -33,12 +33,12 @@ fn available_threads() -> usize {
     })
 }
 
-/// How many helpers should split `items` units of work.
+/// How many threads should split `items` units of work.
 ///
 /// `min_items_per_thread` is the smallest amount of work that pays for a
 /// thread wake-up; below it the pass stays serial. The result is also bounded
-/// by the machine and by [`MAX_HELPER_THREADS`].
-pub(super) fn helper_threads(items: u64, min_items_per_thread: u64) -> usize {
+/// by the machine and by [`MAX_THREADS`].
+pub(crate) fn helper_threads(items: u64, min_items_per_thread: u64) -> usize {
     let per_thread = min_items_per_thread.max(1);
     if items < per_thread {
         return 1;
@@ -48,9 +48,39 @@ pub(super) fn helper_threads(items: u64, min_items_per_thread: u64) -> usize {
 
 /// [`helper_threads`] for a caller that already knows how many ways it wants
 /// to split the work.
-pub(super) fn cap_threads(desired: u64) -> usize {
-    available_threads()
-        .min(MAX_HELPER_THREADS)
-        .min(desired.max(1) as usize)
-        .max(1)
+pub(crate) fn cap_threads(desired: u64) -> usize {
+    let desired = desired.clamp(1, LIMIT.get() as u64) as usize;
+    if desired == 1 {
+        1
+    } else {
+        available_threads().min(desired)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_are_local_and_restored_after_unwinding() {
+        let original = cap_threads(u64::MAX);
+        assert!((1..=MAX_THREADS).contains(&original));
+        with_thread_limit(2, || {
+            assert_eq!(helper_threads(499_999, 250_000), 1);
+            assert_eq!(helper_threads(500_000, 250_000), original.min(2));
+            let result = std::panic::catch_unwind(|| {
+                with_thread_limit(1, || {
+                    with_thread_limit(4, || assert_eq!(cap_threads(4), 1));
+                    assert_eq!(
+                        std::thread::spawn(|| cap_threads(4)).join().unwrap(),
+                        original
+                    );
+                    panic!("end replay");
+                })
+            });
+            assert!(result.is_err());
+            assert_eq!(cap_threads(4), original.min(2));
+        });
+        assert_eq!(cap_threads(4), original);
+    }
 }

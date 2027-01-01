@@ -20,8 +20,15 @@ canvas-raw-tiles = []
 # Keeps the previous canvas-scan matcher available for A/B comparison.
 # Removed once the windowed edge matcher is the only implementation.
 stitch-legacy = []
+# A/B with niri's original ScreenshotWindow path. It also puts each individual
+# window on the clipboard, so never fall back to it in a default build.
+window-ipc-capture = []
+# Compare the window picker against the original full-output renderer.
+window-full-overlay = []
 
 [dependencies]
+csscolorparser = "0.8"
+knuffel = { version = "3.2", default-features = false }
 libc = "0.2"
 # `default-features = false` keeps the frame and dictionary machinery out, which
 # this does not use. The rest is named explicitly because 0.14 moved what used to
@@ -29,6 +36,9 @@ libc = "0.2"
 # `std` pulls in), and both codecs need their `safe-*` gate.
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 png = "0.18"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tempfile = "3"
 wayland-client = { version = "0.31", default-features = false }
 wayland-protocols = { version = "0.32", default-features = false, features = ["client", "unstable", "staging"] }
