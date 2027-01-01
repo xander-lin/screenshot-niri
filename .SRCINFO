@@ -1,14 +1,15 @@
 pkgbase = screenshot-niri
-	pkgdesc = Wayland screenshot tool — region, full-screen, and long/scroll capture with a frozen-background selection overlay
-	pkgver = 0.2.3
+	pkgdesc = Wayland screenshot tool with region, screen, niri window, and scrolling capture
+	pkgver = 0.2.4
 	pkgrel = 1
 	url = https://github.com/xander-lin/screenshot-niri
 	arch = x86_64
+	arch = aarch64
 	license = MIT
 	makedepends = cargo
 	makedepends = git
 	conflicts = screenshot-plain
-	source = screenshot-niri::git+https://github.com/xander-lin/screenshot-niri.git
+	source = screenshot-niri::git+https://github.com/xander-lin/screenshot-niri.git#tag=v0.2.4-niri
 	sha256sums = SKIP
 
 pkgname = screenshot-niri

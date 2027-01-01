@@ -1,45 +1,31 @@
 # screenshot
 
-`screenshot` is a Wayland screenshot tool with region, niri window, and long/scroll capture.
+Capture a region, pick windows across niri workspaces, or scroll a page into one PNG. `screenshot` saves the file and puts it on the clipboard, ready to paste or hand to a script.
 
-- **Normal mode**: drag to select a region — the screen freezes and dims during selection.
-- **Window mode on niri**: press **W**, click the circular window badges across workspaces, then press **Enter** to capture the selected windows as one image.
-- **Long mode**: capture scrolling content by selecting a region, then scrolling — the tool stitches frames into one tall image.
-- **From normal to long with one key**: press **L** while the selection box is being drawn (or while editing it) and the same region becomes a long/scroll capture. The frozen screen is replaced by the live screen through the box; no restart with `--long` needed.
+[Install](#install) · [Shortcuts](#usage) · [Script examples](#passing-a-screenshot-to-a-script)
 
-The binary is named `screenshot`.
+## Watch the demo
 
-## Compositor Compatibility
+https://github.com/user-attachments/assets/3bedde7c-ea8b-4b16-bc54-4be2b99b7aef
 
-There is no compositor-name check: normal and long modes can be launched in any session. Compatibility is left to users to test in their environment.
+[Download the MP4](https://github.com/xander-lin/screenshot-niri/releases/download/v0.2.4-niri/screenshot-demo.mp4) · 1:19 · English on-screen cues
 
-Capture uses `wlr-screencopy` v3, the overlay uses `wlr-layer-shell`, and clipboard serving uses `wlr-data-control`. A Wayland connection and the required protocols must be available; missing capabilities are reported at runtime.
+Long screenshot **0:13** · Windows **0:36** · Paste **0:56** · Shell workflow **1:04**
 
-Full-screen, region and scrolling captures follow the output's rotation and
-reflection, including niri's nested `Flipped180` output. If you rotate an
-output during a running long capture, restart the capture after the change.
-See the [isolated orientation test](tools/test-output-transform/README.md).
+## Quick start
 
-Window mode uses the native niri IPC socket (`$NIRI_SOCKET`) and requires niri 26.12 or newer for tiled window positions. The default build also needs access to niri's Wayland foreign-toplevel list and image-copy capture protocols.
+Run `screenshot` from a terminal or bind it to a key in your compositor. The demo binds it to **PrtSc**.
+
+| To capture | What to do |
+|---|---|
+| A region | Drag over the frozen desktop, then release to save and copy. |
+| A screen | Press **S**, click a screen, then press **Enter**. Keys **1**–**9** capture a numbered screen immediately; **0** captures all screens. |
+| Windows on niri | Press **W**, click the circle on each window, then press **Enter**. Use **↑** and **↓** to change workspaces while picking. |
+| A scrolling page | Hold the mouse button after drawing the box, press **L**, release, then scroll. Press **Enter** to finish. You can also start with `screenshot --long`. |
+
+Press **Esc** to cancel. Press **E** or **P** to request an editor or pinner from [your script](#passing-a-screenshot-to-a-script).
 
 ## Install
-
-### From Source
-
-```bash
-cargo install --git https://github.com/xander-lin/screenshot-niri.git
-```
-
-Use this path on a CPU older than the prebuilt binaries' baseline (see below).
-
-### Prebuilt binaries
-
-The x86_64 release tarballs are built with `-C target-cpu=x86-64-v3`
-(AVX2/BMI/FMA: Intel Haswell, 2013, or AMD Excavator, 2015, and later). They
-will **not** run on older x86_64 CPUs — the kernel kills them with an illegal
-instruction. A `-x86_64-generic` asset is published alongside the v3 one for
-those machines; aarch64 assets use the architecture default. The AUR package
-picks the right one on the machine where it is built (next section).
 
 ### Arch Linux
 
@@ -47,11 +33,39 @@ picks the right one on the machine where it is built (next section).
 paru -S screenshot-niri
 ```
 
-The AUR package checks the CPU feature flags while building and installs the v3
-or generic x86_64 binary automatically — exactly one binary, no runtime
-launcher and no manual choice. On a CPU without AVX2 it falls back to generic;
-the GitHub generic tarball and a source build remain available for anything the
-package does not cover.
+The [AUR package](https://aur.archlinux.org/packages/screenshot-niri) installs
+one prebuilt binary: x86-64-v3 on supported CPUs, generic x86-64 on older CPUs,
+or aarch64 on 64-bit ARM.
+
+### Prebuilt binaries
+
+[Download a release archive](https://github.com/xander-lin/screenshot-niri/releases/latest)
+and extract `screenshot` into a directory on your `PATH`.
+
+| Archive suffix | Use it on |
+|---|---|
+| `x86_64` | x86-64-v3 CPUs, such as Intel Haswell or AMD Excavator and later |
+| `x86_64-generic` | Older 64-bit x86 CPUs, or when unsure which x86 build to choose |
+| `aarch64` | 64-bit ARM |
+
+### From source
+
+```bash
+cargo install --locked --git https://github.com/xander-lin/screenshot-niri.git --tag v0.2.4-niri
+```
+
+## Compositor compatibility
+
+Region, screen and long screenshots require `wlr-screencopy` v3, `wlr-layer-shell`
+and `wlr-data-control`. The program checks for these Wayland protocols at runtime.
+
+The window picker requires **niri 26.12 or newer** for tiled window positions.
+The default build uses niri IPC over `$NIRI_SOCKET`, Wayland foreign toplevels,
+and image-copy capture to get each selected window.
+
+Region, screen and scrolling captures follow the output's rotation and
+reflection. If you rotate an output during a long capture, restart the capture.
+See the [isolated orientation test](tools/test-output-transform/README.md).
 
 ## Usage
 

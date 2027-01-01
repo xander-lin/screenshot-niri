@@ -2,21 +2,21 @@
 # Contributor: screenshot-niri contributors
 
 pkgname=screenshot-niri
-pkgver=0.2.3
+pkgver=0.2.4
 pkgrel=1
-pkgdesc="Wayland screenshot tool — region, full-screen, and long/scroll capture with a frozen-background selection overlay"
-arch=('x86_64')
+pkgdesc="Wayland screenshot tool with region, screen, niri window, and scrolling capture"
+arch=('x86_64' 'aarch64')
 url="https://github.com/xander-lin/screenshot-niri"
 license=('MIT')
 depends=()
 makedepends=('cargo' 'git')
 conflicts=('screenshot-plain')
-source=("screenshot-niri::git+${url}.git")
+source=("screenshot-niri::git+${url}.git#tag=v${pkgver}-niri")
 sha256sums=('SKIP')
 
 build() {
     cd "$srcdir/screenshot-niri"
-    cargo build --release --locked
+    cargo build --release --locked --bin screenshot
 }
 
 check() {
