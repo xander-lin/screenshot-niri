@@ -194,6 +194,9 @@ fn save_windows(
     let action = session.capture_action();
     let layout = niri.layout()?;
     session.close()?;
+    // The full window list includes windows without a current placement.
+    // Only closed windows leave the selection; live ones still need a plan.
+    ids.retain(|&id| layout.has_window(id));
     if ids.is_empty() {
         // While dragging, the workspace reports a temporary replacement as
         // active. Never turn an implicit capture into a shot of that window.
@@ -234,7 +237,7 @@ fn validate_window_plan(selected: &HashSet<u64>, planned: &[u64]) -> Result<(), 
         return Ok(());
     }
     missing.sort_unstable();
-    Err(format!("selected niri windows closed or have no current placement: {missing:?}"))
+    Err(format!("selected niri windows have no current placement: {missing:?}"))
 }
 
 fn run_long(args: &Args, config: &Config) -> CaptureResult {

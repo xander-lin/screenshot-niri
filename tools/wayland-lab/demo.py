@@ -417,6 +417,49 @@ def screen_picker(desktop):
     print('PASS screen picker and cancellation')
 
 
+def closed_window_selection(desktop, executable, notes):
+    def window(app_id):
+        return next((w for w in desktop.windows() if w['app_id'] == app_id), None)
+
+    def pick(window):
+        x, y, width, _ = window_rect(window, 'tile_size')
+        desktop.move((x + width // 2, y + 55))
+        desktop.click()
+
+    def close(window):
+        desktop.niri('action', 'close-window', '--id', str(window['id']))
+        wait_for(lambda: not any(w['id'] == window['id'] for w in desktop.windows()), 'fixture window to close')
+
+    captures = []
+    for select_both in (True, False):
+        atlas = window('demo-atlas')
+        closing = window('demo-notes')
+        if closing is None:
+            desktop.page(executable, notes, NOTES_WIDTH, HEIGHT, 'demo-notes')
+            closing = window('demo-notes')
+        shot = desktop.shot('closed-with-survivor' if select_both else 'closed-with-fallback', '--window')
+        if select_both:
+            pick(atlas)
+        pick(closing)
+        close(closing)
+        desktop.xdo('key', 'Return')
+        png = desktop.finish(shot)
+        require(png_size(png) == window_rect(atlas)[2:], 'The surviving window was not captured')
+        captures.append(png.read_bytes())
+    require(captures[0] == captures[1], 'The empty selection did not fall back to the surviving active window')
+
+    atlas = window('demo-atlas')
+    shot = desktop.shot('closed-without-fallback', '--window')
+    pick(atlas)
+    close(atlas)
+    desktop.xdo('key', 'Return')
+    child, png, trace = shot
+    require(child.wait(timeout=15) == 1 and not child.stdout.read() and not png.exists()
+            and trace.read_text().endswith('screenshot: no active niri window on the current workspace\n'),
+            'The picker did not report an empty workspace after the last window closed')
+    print('PASS closed selections: surviving selection, active fallback and empty workspace')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--test-only', action='store_true')
@@ -441,6 +484,8 @@ def main():
         window_scene(desktop, windows)
         long_scene(desktop, bounds, page, reference)
         screen_picker(desktop)
+        if args.test_only:
+            closed_window_selection(desktop, executable, notes)
         report = {'display': output, 'screenshot_version': run(BINARY, '--version').decode().strip(),
                   'screenshot_sha256': hashlib.sha256(Path(BINARY).read_bytes()).hexdigest(),
                   'niri_version': run('niri', '--version').decode().strip(),

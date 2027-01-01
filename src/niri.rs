@@ -661,6 +661,10 @@ impl PickerMotion {
 }
 
 impl WindowLayoutSnapshot {
+    pub(crate) fn has_window(&self, id: u64) -> bool {
+        self.windows.iter().any(|window| window.id == id)
+    }
+
     pub(crate) fn has_interactive_move(&self) -> bool {
         // A tiled window outside the viewport still belongs to a workspace.
         self.windows.iter().any(Window::is_interactively_moving)
@@ -673,6 +677,7 @@ impl WindowLayoutSnapshot {
             .iter()
             .find(|workspace| workspace.is_focused)?
             .active_window_id
+            .filter(|&id| self.has_window(id))
     }
 
     fn appearance(

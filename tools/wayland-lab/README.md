@@ -50,7 +50,7 @@ sh tools/wayland-lab/demo.sh target/release/screenshot dist/demo-4k
 输出目录必须是新目录。`Xvfb` 不在 PATH 时加 `--xvfb /path/to/Xvfb`。
 依赖：Linux、`bwrap`、支持窗口坐标的 niri 26.12+、Xvfb、`xdotool`、`wl-paste`、Python 3.9+、C 编译器、`pkg-config`、`wayland-scanner`、Wayland client 开发文件、`wayland-protocols`、`rsvg-convert`、ImageMagick 7。录制还需要 X11/Xext 开发文件、FFmpeg（FFV1、libx265）和 FFprobe。字幕用 Noto Sans CJK SC，等宽字用 DejaVu Sans Mono。
 
-`--test-only` 跳过录制与编码，验证框选和长图相对确定像素源逐字节一致、双窗在同一图内且左右内容正确、每次 PNG 和剪贴板一致，以及 S 选屏、Esc 取消。合成页面按确定的距离滚动，每步等到 screencopy 收到新帧，再推进下一步。方向回归工具保持独立，仍可做宿主画面与 Wayland 输出的交叉验证。该录制台只有一个输出；多显示器、混合缩放和实体滚轮手感仍应在目标桌面验证。
+`--test-only` 跳过录制与编码，验证框选和长图相对确定像素源逐字节一致、双窗在同一图内且左右内容正确、每次 PNG 和剪贴板一致，以及 S 选屏、Esc 取消。还验证关闭已选窗口后的三种结果：保留仍打开的选窗、回退到活动窗口、工作区为空时不输出。合成页面按确定的距离滚动，每步等到 screencopy 收到新帧，再推进下一步。方向回归工具保持独立，仍可做宿主画面与 Wayland 输出的交叉验证。该录制台只有一个输出；多显示器、混合缩放和实体滚轮手感仍应在目标桌面验证。
 
 ### 早期合成场景
 
