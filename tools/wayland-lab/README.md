@@ -1,8 +1,42 @@
-# 4K 测试与录制台
+# Wayland 测试与录制台
+
+## 1080p 产品演示：真实桌面，一条连续原片
+
+`promo.sh` 在 1920×1080 的独立 niri 上打开真实 Chromium、Zed 和 Kitty/btop。
+网页是 Python 官方教程的离线原版，Zed 打开的文件是实际运行的 [shell 适配器](workflow.sh)。
+btop 显示这次录制环境的 CPU、内存与进程，包含录制开销，不能拿来当截图工具的性能基准。
+
+```sh
+mkdir -p target/promo-input
+curl -fL https://docs.python.org/3.14/archives/python-3.14-docs-html.zip \
+    -o target/promo-input/python-docs.zip
+unzip -q target/promo-input/python-docs.zip -d target/promo-input
+sh tools/wayland-lab/promo.sh --docs target/promo-input/python-3.14-docs-html \
+    target/release/screenshot dist/demo-1080p
+```
+
+依赖见下方测试台，此外需要 Chromium、Zed (`zeditor`)、Kitty、btop、带 WebSocket 的 Node.js
+和支持 `ass` 滤镜的 FFmpeg。`--test-only` 跳过录制和剪辑；`--xvfb PATH` 可指定 Xvfb。
+Chromium 只读挂载官方离线文档，在隔离会话中运行；本地调试接口只读取该页的 `window.scrollY`，用于独立核对长图。
+
+| 章节 | 实录 |
+|---|---|
+| 桌面 | niri 原生 Overview、切回 Chromium、滚动 Python 教程；右侧 btop。 |
+| 框选和选屏 | H 切换光标，拖选、C 缩边、E 保存与剪贴板；S 点选全屏，Esc 取消；字幕注明数字键。 |
+| 跨工作区选窗 | 从普通模式按 W，分别勾选 Chromium 和另一工作区的 Zed，Enter 导出拼图，在浏览器打开。 |
+| 长截图 | 框选 → L → 滚动 → C → 拉宽边界 → C → 继续滚动 → R 对照画布 → Enter → 浏览器打开 PNG。 |
+| 可组合命令 | 在 Zed 查看适配器，通过 Kitty 执行 `screenshot --url -o …` 的封装和 `tee`；按 P，核对含空格的路径和 `wl-paste` 文件 URI。 |
+
+`clips/continuous.mkv` 是一路实录，`timeline.json` 以帧标记字幕，`verification.json` 保存真实输出。
+剪辑只给原片叠说明、开场/收尾和章节，不删减任何关键操作。需要重剪时，从原片和时间线运行
+`python3 -B tools/wayland-lab/promo_edit.py dist/demo-1080p`，已有母版须先移开。
+发布版仍以 RGB FFV1 母版为输入，用 CPU libx265 编码为 H.265 Main 10、BT.709；整片 30 fps，不放大分辨率。
+
+## 4K 像素回归台
 
 在独立的 Xvfb + niri 桌面上运行真正的 `screenshot`。默认是原生 3840×2160、1×，从 niri IPC 核对尺寸。测试和录制不需要实体 4K 屏，也不会连接宿主显示、会话剪贴板、家目录或网络。合成页面、视觉设计及分镜随源码保存。
 
-## 运行
+### 运行
 
 ```sh
 cargo build --locked --release --bin screenshot
@@ -15,7 +49,7 @@ sh tools/wayland-lab/demo.sh target/release/screenshot dist/demo-4k
 
 `--test-only` 跳过录制与编码，验证框选和长图相对确定像素源逐字节一致、双窗在同一图内且左右内容正确、每次 PNG 和剪贴板一致，以及 S 选屏、Esc 取消。合成页面按确定的距离滚动，每步等到 screencopy 收到新帧，再推进下一步。方向回归工具保持独立，仍可做宿主画面与 Wayland 输出的交叉验证。该录制台只有一个输出；多显示器、混合缩放和实体滚轮手感仍应在目标桌面验证。
 
-## 分镜
+### 早期合成场景
 
 | 段落 | 画面与操作 | 验收 |
 |---|---|---|
@@ -25,7 +59,7 @@ sh tools/wayland-lab/demo.sh target/release/screenshot dist/demo-4k
 | 长图 | 从一屏内框出区域，逐段滚动地图内容，Enter 完成 | 右侧窗口不动，实时预览增长；展示生成的纵向 PNG |
 | 收尾 | “让截图跟上思路”与项目仓库地址 | 2.8 秒，可直接读出地址 |
 
-## 母版与发布版
+### 4K 母版与发布版
 
 - `clips/`：三段桌面素材，直接读取嵌套 niri 窗口的 RGB 像素，写为 FFV1 v3（4K/30、切片 CRC）。拖动与页面更新按步骤采样；停留处有意复用同一画面，播放节奏不随实时编码速度变化。这不是帧率性能测试。
 - `captures/`：真实 UI 写出的 PNG；`verification.json` 保存尺寸、被测二进制和 niri 版本。

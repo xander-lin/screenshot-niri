@@ -139,8 +139,11 @@ def pending_damage_capture(trace):
 
 
 class Desktop:
-    def __init__(self, filming):
+    def __init__(self, filming, *, size=(WIDTH, HEIGHT), fps=FPS, config=None):
         self.filming = filming
+        self.width, self.height = size
+        self.fps = fps
+        self.config = config or TEST_TOOLS / 'wayland-lab/niri.kdl'
         self.children = []
         self.env = dict(os.environ)
         self.runtime = Path(self.env['XDG_RUNTIME_DIR'])
@@ -189,23 +192,23 @@ class Desktop:
         rd, wr = os.pipe()
         try:
             with os.fdopen(rd, 'rb') as display:
-                self.spawn(['/test-bin/Xvfb', '-displayfd', str(wr), '-screen', '0', f'{WIDTH}x{HEIGHT}x24',
+                self.spawn(['/test-bin/Xvfb', '-displayfd', str(wr), '-screen', '0', f'{self.width}x{self.height}x24',
                             '-nolisten', 'tcp', '-noreset'], 'xvfb', pass_fds=(wr,))
                 self.env['DISPLAY'] = f':{int(line(display, "Xvfb"))}'
         finally:
             os.close(wr)
-        self.spawn(['niri', '--config', TEST_TOOLS / 'wayland-lab/niri.kdl'], 'niri')
+        self.spawn(['niri', '--config', self.config], 'niri')
         socket = wait_for(lambda: next(self.runtime.glob('niri.*.sock'), None), 'niri IPC')
         self.env['NIRI_SOCKET'] = str(socket)
         self.env['WAYLAND_DISPLAY'] = socket.name.split('.')[1]
         self.window = int(self.xdo('search', '--sync', '--onlyvisible', '--name', '^niri$').split()[0])
-        self.xdo('windowmove', self.window, 0, 0, 'windowsize', '--sync', self.window, WIDTH, HEIGHT)
+        self.xdo('windowmove', self.window, 0, 0, 'windowsize', '--sync', self.window, self.width, self.height)
         self.xdo('windowfocus', '--sync', self.window)
         def native_output():
             output = json.loads(self.niri('--json', 'outputs'))['winit']['logical']
-            return output if (output['width'], output['height'], output['scale']) == (WIDTH, HEIGHT, 1) else None
+            return output if (output['width'], output['height'], output['scale']) == (self.width, self.height, 1) else None
 
-        output = wait_for(native_output, '3840×2160 niri output at 1×')
+        output = wait_for(native_output, f'{self.width}×{self.height} niri output at 1×')
         self.pointer = self.spawn([pointer], 'pointer', stdin=sp.PIPE, stdout=sp.PIPE)
         require(line(self.pointer.stdout, 'virtual pointer') == b'ready', 'Virtual pointer did not initialize')
         return output
@@ -223,7 +226,7 @@ class Desktop:
         require(line(page.stdout, 'scroll fixture') == str(offset).encode(), 'Fixture did not apply scroll')
 
     def move(self, point):
-        self.pointer_command(f'move {point[0]} {point[1]} {WIDTH} {HEIGHT}')
+        self.pointer_command(f'move {point[0]} {point[1]} {self.width} {self.height}')
 
     def button(self, pressed):
         self.pointer_command(f'button {int(pressed)}')
@@ -238,11 +241,11 @@ class Desktop:
         require(line(self.pointer.stdout, 'virtual pointer') == b'ok', f'Virtual pointer rejected {command}')
 
     def glide(self, start, end, seconds):
-        if not self.filming:
+        if self.recorder is None:
             self.move(end)
             time.sleep(.15)
             return
-        steps = round(seconds * FPS)
+        steps = max(1, round(seconds * self.fps))
         for step in range(1, steps + 1):
             t = step / steps
             ease = t * t * (3 - 2 * t)
@@ -254,15 +257,18 @@ class Desktop:
         if self.recorder is None:
             time.sleep(min(seconds, .22))
         else:
-            self.sample(max(1, round(seconds * FPS)))
+            self.sample(max(1, round(seconds * self.fps)))
 
     def sample(self, frames):
         # Let the private compositor present the results of the input event.
         # The output clock is in frames, independent of encoder wall time.
         time.sleep(.055)
-        self.recorder.stdin.write(f'{frames}\n'.encode())
+        self.frame_request(str(frames), frames)
+
+    def frame_request(self, request, frames):
+        self.recorder.stdin.write(f'{request}\n'.encode())
         self.recorder.stdin.flush()
-        require(line(self.recorder.stdout, 'Xvfb frame sampler') == b'ok', 'Could not record the native 4K frame')
+        require(line(self.recorder.stdout, 'Xvfb frame sampler') == b'ok', 'Could not record the native desktop frame')
         self.recorded_frames += frames
 
     def shot(self, name, *args):
@@ -291,10 +297,11 @@ class Desktop:
         self.recorded_frames = 0
         try:
             encoder = self.spawn(['ffmpeg', '-hide_banner', '-loglevel', 'warning', '-nostdin',
-                                  '-f', 'rawvideo', '-pixel_format', 'bgr0', '-framerate', str(FPS),
-                                  '-video_size', f'{WIDTH}x{HEIGHT}', '-i', 'pipe:0', '-an', *FFV1, clip],
+                                  '-f', 'rawvideo', '-pixel_format', 'bgr0', '-framerate', str(self.fps),
+                                  '-video_size', f'{self.width}x{self.height}', '-i', 'pipe:0', '-an', *FFV1, clip],
                                  f'{name}-record', stdin=pixels)
-            self.recorder = self.spawn([self.frame_sampler, str(self.window), str(write_pixels)],
+            self.recorder = self.spawn([self.frame_sampler, str(self.window), str(write_pixels),
+                                        str(self.width), str(self.height)],
                                        f'{name}-sampler', pass_fds=(write_pixels,), stdin=sp.PIPE, stdout=sp.PIPE)
         finally:
             os.close(pixels)
@@ -309,7 +316,7 @@ class Desktop:
         actual = int(run('ffprobe', '-v', 'error', '-count_packets', '-select_streams', 'v:0',
                          '-show_entries', 'stream=nb_read_packets', '-of', 'csv=p=0', clip))
         require(actual == self.recorded_frames, f'{name}: expected {self.recorded_frames} frames, got {actual}')
-        print(f'{name}: {actual} verified 4K frames ({actual / FPS:.2f} s)')
+        print(f'{name}: {actual} verified {self.width}×{self.height} frames ({actual / self.fps:.2f} s)')
 
 
 def region_scene(desktop, bounds, pixels):

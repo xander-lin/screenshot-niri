@@ -49,10 +49,14 @@ int main(void) {
         clock_gettime(CLOCK_MONOTONIC, &now);
         uint32_t time = now.tv_sec * 1000u + now.tv_nsec / 1000000u;
         unsigned x, y, width, height, press;
+        int scroll;
         if (sscanf(command, "move %u %u %u %u", &x, &y, &width, &height) == 4)
             wl_proxy_marshal_flags(pointer, MOTION_ABSOLUTE, NULL, 1, 0, time, x, y, width, height);
         else if (sscanf(command, "button %u", &press) == 1 && press <= 1)
             wl_proxy_marshal_flags(pointer, BUTTON, NULL, 1, 0, time, BTN_LEFT, press);
+        else if (sscanf(command, "wheel %d", &scroll) == 1 && scroll >= -2000 && scroll <= 2000)
+            wl_proxy_marshal_flags(pointer, AXIS, NULL, 1, 0, time, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                   wl_fixed_from_int(scroll));
         else
             return 2;
         wl_proxy_marshal_flags(pointer, FRAME, NULL, 1, 0);

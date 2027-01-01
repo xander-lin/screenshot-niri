@@ -64,33 +64,34 @@ def result_image(name, index, title):
     return output
 
 
-def video_info(path):
+def video_info(path, *, size=(WIDTH, HEIGHT), fps=FPS):
     data = json.loads(run('ffprobe', '-v', 'error', '-show_streams', '-show_format', '-of', 'json', path))
-    require(len(data['streams']) == 1, f'{path}: expected a single video stream')
-    video = data['streams'][0]
-    require((video['width'], video['height'], video['avg_frame_rate']) == (WIDTH, HEIGHT, f'{FPS}/1'),
-            f'{path}: expected native 4K at {FPS} fps')
+    streams = [stream for stream in data['streams'] if stream['codec_type'] != 'data']
+    require(len(streams) == 1 and streams[0]['codec_type'] == 'video', f'{path}: expected a single video stream')
+    video = streams[0]
+    require((video['width'], video['height'], video['avg_frame_rate']) == (*size, f'{fps}/1'),
+            f'{path}: expected {size[0]}×{size[1]} at {fps} fps')
     return video, float(data['format']['duration'])
 
 
-def encode(crf=15, preset='slow'):
-    video, duration = video_info(MASTER)
+def encode(crf=15, preset='slow', *, master=MASTER, output=VIDEO, size=(WIDTH, HEIGHT), fps=FPS):
+    video, duration = video_info(master, size=size, fps=fps)
     require(video['codec_name'] == 'ffv1' and video['pix_fmt'] == 'bgr0', 'Input must be the lossless RGB master')
-    candidate = VIDEO.with_name(VIDEO.stem + '.partial.mp4')
-    require(not VIDEO.exists() and not candidate.exists(), 'Move the previous MP4 aside before encoding again')
-    ffmpeg('libx265', '-i', MASTER, '-map', '0:v:0', '-an',
+    candidate = output.with_name(output.stem + '.partial.mp4')
+    require(not output.exists() and not candidate.exists(), 'Choose a new MP4 path or move the previous MP4 aside')
+    ffmpeg('libx265', '-i', master, '-map', '0:v:0', '-an',
            '-vf', 'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p10le',
            '-c:v', 'libx265', '-preset', preset, '-crf', str(crf),
            '-x265-params', 'pools=6:frame-threads=3:aq-mode=3:keyint=60',
            '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
            '-bsf:v', BT709_HEVC, '-tag:v', 'hvc1', '-movflags', '+faststart', candidate)
-    result, result_duration = video_info(candidate)
+    result, result_duration = video_info(candidate, size=size, fps=fps)
     require(result['codec_name'] == 'hevc' and result['pix_fmt'] == 'yuv420p10le'
             and abs(duration - result_duration) < .06, 'H.265 deliverable does not match the master')
     require(all(result.get(field) == 'bt709' for field in ('color_space', 'color_primaries', 'color_transfer'))
             and result.get('color_range') == 'tv', 'H.265 deliverable is missing its BT.709 color metadata')
-    candidate.rename(VIDEO)
-    print(f'{VIDEO}: {WIDTH}×{HEIGHT} / {FPS} fps / {result_duration:.2f} s / H.265 Main 10')
+    candidate.rename(output)
+    print(f'{output}: {size[0]}×{size[1]} / {fps} fps / {result_duration:.2f} s / H.265 Main 10')
 
 
 def contact_sheet(segments):

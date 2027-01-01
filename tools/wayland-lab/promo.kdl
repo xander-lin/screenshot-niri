@@ -1,0 +1,25 @@
+cursor { xcursor-theme "Adwaita"; xcursor-size 34; }
+layout {
+    gaps 18
+    background-color "#20242c"
+    default-column-width { fixed 1218; }
+    focus-ring { width 3; active-color "#8db6ec"; inactive-color "#535a6c"; }
+    shadow { on; softness 20; spread 4; }
+}
+overview { workspace-shadow { on; }; }
+window-rule {
+    geometry-corner-radius 9
+    clip-to-geometry true
+}
+window-rule {
+    match app-id="demo-btop"
+    default-column-width { fixed 642; }
+}
+window-rule {
+    match app-id="demo-shell"
+    default-column-width { fixed 700; }
+}
+workspace "reading"
+workspace "editing"
+hotkey-overlay { skip-at-startup; }
+xwayland-satellite { off; }
