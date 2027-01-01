@@ -307,6 +307,12 @@ cargo build --release
 
 Requires Rust 1.88+ (declared as `rust-version` in `Cargo.toml`).
 
+### Live testing and demo recording
+
+The [4K Wayland lab](tools/wayland-lab/README.md) checks the real UI in an
+isolated niri session and can record the same workflows as a 4K demo. It
+keeps an RGB FFV1 master and encodes a separate H.265 Main 10 MP4 with libx265.
+
 ### Measuring long capture
 
 ```sh

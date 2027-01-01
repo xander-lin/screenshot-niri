@@ -1,11 +1,13 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include "xdg-shell-client.h"
@@ -15,12 +17,19 @@ static struct wl_shm *shm;
 static struct xdg_wm_base *shell;
 static struct wl_surface *surface;
 static int ready, done, width = 660, height = 480, scroll;
+static const uint32_t *artwork;
+static int artwork_width, artwork_height;
 
 static void released(void *data, struct wl_buffer *buffer) { wl_buffer_destroy(buffer); }
 static const struct wl_buffer_listener buffer_listener = { released };
 
 /* Keep this asymmetric pattern in sync with page_pixel in verify.py. */
 static uint32_t page_pixel(unsigned x, unsigned y) {
+    if (artwork) {
+        if (x >= (unsigned)artwork_width || y >= (unsigned)artwork_height)
+            return 0xff101922u;
+        return artwork[(size_t)y * artwork_width + x];
+    }
     unsigned color = ((y / 7) * 97) ^ ((y / 19) * 27) ^ ((y / 37) * 117);
     unsigned r = 24 + ((color ^ (x / 41 * 19)) % 185);
     unsigned g = 25 + (((color * 3) ^ (x / 53 * 13)) % 185);
@@ -73,7 +82,29 @@ static void global(void *data, struct wl_registry *registry, uint32_t name, cons
 static void remove_global(void *data, struct wl_registry *registry, uint32_t name) {}
 static const struct wl_registry_listener registry_listener = { global, remove_global };
 
-int main(void) {
+int main(int argc, char **argv) {
+    const char *app_id = "transform-test-page";
+    if (argc != 1) {
+        if (argc != 5) {
+            fprintf(stderr, "Usage: %s [BGRA_FILE WIDTH HEIGHT APP_ID]\n", argv[0]);
+            return 2;
+        }
+        artwork_width = atoi(argv[2]);
+        artwork_height = atoi(argv[3]);
+        if (artwork_width < 1 || artwork_width > 16384 || artwork_height < 1 || artwork_height > 16384)
+            return 2;
+        size_t bytes = (size_t)artwork_width * artwork_height * sizeof(uint32_t);
+        int fd = open(argv[1], O_RDONLY);
+        struct stat info;
+        if (fd < 0 || fstat(fd, &info) || (size_t)info.st_size != bytes) {
+            fprintf(stderr, "Invalid artwork buffer: %s\n", argv[1]);
+            return 2;
+        }
+        artwork = mmap(NULL, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (artwork == MAP_FAILED) { perror("artwork mmap"); return 1; }
+        app_id = argv[4];
+    }
     struct wl_display *display = wl_display_connect(NULL);
     if (!display) { perror("connect isolated Wayland"); return 1; }
     struct wl_registry *registry = wl_display_get_registry(display);
@@ -85,7 +116,7 @@ int main(void) {
     xdg_surface_add_listener(xdg, &surface_listener, NULL);
     struct xdg_toplevel *top = xdg_surface_get_toplevel(xdg);
     xdg_toplevel_add_listener(top, &top_listener, NULL);
-    xdg_toplevel_set_app_id(top, "transform-test-page");
+    xdg_toplevel_set_app_id(top, app_id);
     xdg_toplevel_set_title(top, "Transform test pattern");
     wl_surface_commit(surface);
     struct pollfd fds[] = { { wl_display_get_fd(display), POLLIN }, { STDIN_FILENO, POLLIN } };

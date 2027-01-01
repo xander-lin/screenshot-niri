@@ -1,0 +1,20 @@
+cursor {
+    xcursor-size 52
+}
+layout {
+    gaps 56
+    background-color "#101b2b"
+    default-column-width { fixed 2304; }
+    focus-ring { width 5; active-color "#69e6d5"; inactive-color "#354458"; }
+}
+window-rule {
+    geometry-corner-radius 22
+    clip-to-geometry true
+}
+window-rule {
+    match app-id="demo-notes"
+    default-column-width { fixed 1248; }
+}
+animations { off; }
+hotkey-overlay { skip-at-startup; }
+xwayland-satellite { off; }

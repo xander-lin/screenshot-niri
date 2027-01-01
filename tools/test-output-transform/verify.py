@@ -10,8 +10,8 @@ import subprocess as sp
 import sys
 import time
 
-root = Path('/test-input')
-binary = root / 'screenshot'
+root = Path('/test-tools/test-output-transform')
+binary = Path('/test-bin/screenshot')
 if Path.cwd() != Path('/test-results') or not binary.is_file() or any(
     name in os.environ for name in ('DISPLAY', 'WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'NIRI_SOCKET', 'XAUTHORITY')
 ):
@@ -193,7 +193,7 @@ try:
     run('cc', '-O2', '-I', generated, root / 'page.c', generated / 'xdg-shell-code.c', '-o', page_binary,
         *wayland_flags)
     rd,wr = os.pipe()
-    spawn(root/'Xvfb','-displayfd',str(wr),'-screen','0','1440x1000x24',
+    spawn('/test-bin/Xvfb','-displayfd',str(wr),'-screen','0','1440x1000x24',
           '-nolisten','tcp','-noreset',label='xvfb',pass_fds=(wr,))
     os.close(wr)
     with os.fdopen(rd,'rb') as pipe:
